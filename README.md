@@ -1,0 +1,159 @@
+# Log Ingestion Platform
+
+A small log ingestion service written in Go. Applications send structured log events over HTTP; the service validates them, holds them in a buffered channel, and background workers write them to PostgreSQL in batches instead of one row at a time.
+
+This is a learning project: the goal is to learn Go by building something real, one concept at a time.
+
+## How it works
+
+```text
+ Applications
+      │  POST /api/v1/logs (JSON)
+      ▼
+ HTTP handler ── validates the event, returns 202 Accepted
+      │
+      ▼
+ Buffered channel (the queue)
+      │
+      ▼
+ Worker goroutines ── each collects events into a batch
+      │                and flushes when the batch is full
+      │                or a timer fires
+      ▼
+ PostgreSQL ◄── GET /api/v1/logs reads stored events
+```
+
+`202 Accepted` means the event is in the queue, not yet saved. Workers save it within one flush interval.
+
+## Tech stack
+
+| Tool | Used for |
+| --- | --- |
+| Go (standard library) | HTTP server, JSON, goroutines and channels |
+| PostgreSQL | Storing log events |
+| pgx | Go driver for PostgreSQL |
+| Docker and Docker Compose | Running Postgres and the app locally |
+
+Everything runs on your own machine at no cost.
+
+## Project structure
+
+```text
+log-ingestion/
+├── cmd/server/main.go     # entry point: wires everything together
+├── internal/
+│   ├── config/            # reads settings from environment variables
+│   ├── logs/              # LogEvent type, validation, HTTP handlers
+│   ├── pipeline/          # buffered channel and batching workers
+│   └── storage/           # batch writers: JSON file and PostgreSQL
+├── migrations/            # SQL that creates the logs table
+├── Dockerfile
+└── docker-compose.yml
+```
+
+## Getting started
+
+### Prerequisites
+
+- [Go](https://go.dev/dl/) (the version in `go.mod` or newer)
+- [Docker Desktop](https://www.docker.com/products/docker-desktop/) or Docker Engine with Compose
+
+### Run while developing
+
+Start only the database in Docker, and run the Go code directly so changes take effect immediately:
+
+```bash
+docker compose up -d postgres
+go run ./cmd/server
+```
+
+### Run everything in Docker
+
+```bash
+docker compose up --build
+```
+
+The API is then available at `http://localhost:8080`.
+
+### Reset the database
+
+The SQL in `migrations/` runs only when the database is first created. After changing it, wipe the database and start again:
+
+```bash
+docker compose down -v
+docker compose up -d postgres
+```
+
+## API
+
+### Send a log event
+
+```bash
+curl -X POST http://localhost:8080/api/v1/logs \
+  -H "Content-Type: application/json" \
+  -d '{
+    "service_name": "payment-service",
+    "severity": "ERROR",
+    "message": "Payment processing failed",
+    "event_timestamp": "2026-12-10T10:30:00Z",
+    "metadata": { "transaction_id": "TXN001", "amount": 250, "currency": "GHS" }
+  }'
+```
+
+Response (`202 Accepted`):
+
+```json
+{
+  "status": "accepted",
+  "message": "Log event accepted for processing",
+  "event_id": "generated-uuid"
+}
+```
+
+Required fields: `service_name`, `severity`, `message`, `event_timestamp`. `metadata` is optional.
+
+Severity must be one of `DEBUG`, `INFO`, `WARNING`, `ERROR`, `FATAL`.
+
+### Read stored events
+
+```bash
+curl "http://localhost:8080/api/v1/logs?service_name=payment-service&severity=ERROR"
+```
+
+## Configuration
+
+Settings come from environment variables:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `APP_PORT` | `8080` | Port the HTTP server listens on |
+| `DATABASE_URL` | none | PostgreSQL connection string |
+| `QUEUE_CAPACITY` | `10000` | Maximum events waiting in the channel |
+| `WORKER_COUNT` | `4` | Number of worker goroutines |
+| `BATCH_SIZE` | `500` | Events per batch before a flush |
+| `FLUSH_INTERVAL` | `5s` | Flush a partial batch after this long |
+
+When running with `go run`, the database is at `localhost`:
+
+```bash
+export DATABASE_URL="postgres://logs:logs@localhost:5432/logs?sslmode=disable"
+```
+
+## Running tests
+
+```bash
+go test ./...
+go test -race ./...   # also checks for data races between goroutines
+```
+
+## Roadmap
+
+- [ ] **Week 1: HTTP server.** `POST /api/v1/logs` reads JSON, validates it and returns `202`.
+- [ ] **Week 2: Goroutines and channels.** The handler sends events into a buffered channel; worker goroutines read them.
+- [ ] **Week 3: Batching.** Workers collect events and flush them to a JSON file by size or by timer.
+- [ ] **Week 4: PostgreSQL.** Batches are written to Postgres in one insert; `GET /api/v1/logs` reads them back.
+- [ ] **Week 5: Graceful shutdown and tests.** Ctrl+C saves queued events before exiting; unit tests cover validation and batching.
+
+## What I'm learning
+
+Structs and methods, error handling, JSON encoding, `net/http`, interfaces, goroutines, channels, `select`, `sync.WaitGroup`, `context`, and testing in Go.
