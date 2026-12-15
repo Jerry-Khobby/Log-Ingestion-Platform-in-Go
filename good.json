@@ -1,0 +1,7 @@
+{
+  "service_name": "payment-service",
+  "severity": "error",
+  "message": "Payment processing failed",
+  "event_timestamp": "2026-12-10T10:30:00Z",
+  "metadata": { "transaction_id": "TXN001", "amount": 250 }
+}
