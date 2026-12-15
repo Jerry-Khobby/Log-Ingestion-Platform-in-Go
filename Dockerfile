@@ -1,6 +1,6 @@
 # ---------- Stage 1: build ----------
 # Match this version to the one `go version` prints on your machine.
-FROM golang:1.26-alpine AS build
+FROM golang:1.27-alpine AS build
 
 WORKDIR /src
 
