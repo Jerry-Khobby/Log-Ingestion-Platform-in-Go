@@ -1,14 +1,27 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/config"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/logs"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/pipeline"
+)
+
+// Together these must stay under stop_grace_period in docker-compose.yml (30s),
+// or Docker kills the server before it has finished.
+const (
+	httpShutdownTimeout = 5 * time.Second
+	drainTimeout        = 20 * time.Second
 )
 
 func main() {
@@ -18,7 +31,7 @@ func main() {
 	}
 
 	queue := pipeline.NewQueue(cfg.QueueCapacity, cfg.EnqueueTimeout)
-	pipeline.StartWorkers(cfg.WorkerCount, queue)
+	workers := pipeline.StartWorkers(cfg.WorkerCount, queue)
 
 	go reportQueue(queue)
 
@@ -31,7 +44,48 @@ func main() {
 	addr := ":" + cfg.Port
 	log.Printf("listening on %s with %d workers, queue capacity %d",
 		addr, cfg.WorkerCount, cfg.QueueCapacity)
-	log.Fatal(http.ListenAndServe(addr, mux))
+
+	// ctx is cancelled by Ctrl+C or by SIGTERM, which `docker stop` sends.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv := &http.Server{Addr: addr, Handler: mux}
+	go func() {
+		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("http server: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	stop() // a second Ctrl+C now quits immediately
+	shutdown(srv, queue, workers)
+}
+
+// shutdown stops the server without losing accepted events. The order matters:
+// finish open requests, close the queue, then let the workers empty it.
+func shutdown(srv *http.Server, queue *pipeline.Queue, workers *sync.WaitGroup) {
+	log.Printf("shutting down, %d events waiting", queue.Len())
+
+	ctx, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		log.Printf("http shutdown: %v", err)
+	}
+
+	queue.Close()
+
+	done := make(chan struct{})
+	go func() {
+		workers.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		log.Println("shutdown complete, queue is empty")
+	case <-time.After(drainTimeout):
+		log.Printf("shutdown timed out, %d waiting events lost", queue.Len())
+	}
 }
 
 // reportQueue prints how full the queue is every 2 seconds.
