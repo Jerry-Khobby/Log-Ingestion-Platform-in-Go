@@ -75,6 +75,7 @@ func (h *Handler) createLog(w http.ResponseWriter, r *http.Request) {
 
 	// 5. Hand the event over for processing.
 	if err := h.queue.Enqueue(r.Context(), e); err != nil {
+		w.Header().Set("Retry-After", "1") // seconds
 		writeError(w, http.StatusServiceUnavailable, "queue_full", "the server is busy, try again shortly", nil)
 		return
 	}
