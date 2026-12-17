@@ -46,7 +46,7 @@ log-ingestion/
 │   ├── logs/              # LogEvent type, validation, HTTP handlers
 │   ├── pipeline/          # buffered channel and batching workers
 │   └── storage/           # batch writers: JSON file and PostgreSQL
-├── migrations/            # SQL that creates the logs table
+├── migrations/            # numbered SQL migrations (up and down)
 ├── Dockerfile
 └── docker-compose.yml
 ```
@@ -75,13 +75,30 @@ docker compose up --build
 
 The API is then available at `http://localhost:8080`.
 
+### Database migrations
+
+`docker compose up` runs a one-off `migrate` container before the app starts. It applies any files in `migrations/` that haven't run yet and records them in the `schema_migrations` table. The app only starts if this succeeds.
+
+To change the schema, add a new pair of files with the next number, for example `003_add_something.up.sql` and `003_add_something.down.sql`. Don't edit a migration that has already run: it won't run again.
+
+```bash
+# Apply new migrations
+docker compose run --rm migrate
+
+# Undo the most recent migration
+docker compose run --rm migrate -path=/migrations \
+  -database="postgres://logs:logs@postgres:5432/logs?sslmode=disable" down 1
+```
+
+On Git Bash for Windows, put `MSYS_NO_PATHCONV=1` before the second command, or it rewrites `/migrations` into a Windows path.
+
 ### Reset the database
 
-The SQL in `migrations/` runs only when the database is first created. After changing it, wipe the database and start again:
+This deletes every stored event. The migrations run again on the next start:
 
 ```bash
 docker compose down -v
-docker compose up -d postgres
+docker compose up -d
 ```
 
 ## API
