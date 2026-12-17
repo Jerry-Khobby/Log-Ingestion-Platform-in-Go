@@ -144,8 +144,13 @@ Settings come from environment variables:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `APP_PORT` | `8080` | Port the HTTP server listens on |
-| `DATABASE_URL` | none | PostgreSQL connection string |
+| `STORAGE` | `file` | Where batches are saved: `file` or `postgres` (Docker Compose uses `postgres`) |
+| `DATABASE_URL` | none | PostgreSQL connection string, required when `STORAGE=postgres` |
+| `DB_MAX_CONNECTIONS` | `10` | Size of the connection pool; at least `WORKER_COUNT` |
+| `INSERT_STRATEGY` | `copy` | `copy` (COPY into a staging table, then insert) or `unnest` (one `INSERT` from arrays) |
+| `DATA_DIR` | `data` | Folder for the daily JSONL files when `STORAGE=file` |
 | `QUEUE_CAPACITY` | `10000` | Maximum events waiting in the channel |
+| `ENQUEUE_TIMEOUT` | `250ms` | How long a request waits for queue space before getting `503` |
 | `WORKER_COUNT` | `4` | Number of worker goroutines |
 | `BATCH_SIZE` | `500` | Events per batch before a flush |
 | `FLUSH_INTERVAL` | `5s` | Flush a partial batch after this long |
@@ -153,6 +158,7 @@ Settings come from environment variables:
 When running with `go run`, the database is at `localhost`:
 
 ```bash
+export STORAGE=postgres
 export DATABASE_URL="postgres://logs:logs@localhost:5432/logs?sslmode=disable"
 ```
 
@@ -161,6 +167,12 @@ export DATABASE_URL="postgres://logs:logs@localhost:5432/logs?sslmode=disable"
 ```bash
 go test ./...
 go test -race ./...   # also checks for data races between goroutines
+```
+
+The Postgres tests are skipped unless `TEST_DATABASE_URL` is set. With the Compose database running, this runs them too. Each test works in its own temporary schema, so stored events are never touched:
+
+```bash
+TEST_DATABASE_URL="postgres://logs:logs@localhost:5432/logs?sslmode=disable" go test ./internal/storage
 ```
 
 ## Roadmap
