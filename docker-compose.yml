@@ -9,13 +9,25 @@ services:
       - "5432:5432" # so `go run` on your laptop can reach it too
     volumes:
       - pgdata:/var/lib/postgresql/data
-      # Every .sql file here runs once, the first time the database is created.
-      - ./migrations:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U logs -d logs"]
       interval: 5s
       timeout: 3s
       retries: 10
+
+  # Applies any migrations in ./migrations that haven't run yet, then exits.
+  # It records what has run in the schema_migrations table.
+  migrate:
+    image: migrate/migrate:v4.19.1
+    volumes:
+      - ./migrations:/migrations:ro
+    command:
+      - -path=/migrations
+      - -database=postgres://logs:logs@postgres:5432/logs?sslmode=disable
+      - up
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   app:
     build: .
@@ -33,8 +45,8 @@ services:
     volumes:
       - ./data:/data # the JSONL files appear in ./data on your machine
     depends_on:
-      postgres:
-        condition: service_healthy # wait until Postgres accepts connections
+      migrate:
+        condition: service_completed_successfully # never start against a missing table
     # Time Docker waits after Ctrl+C / SIGTERM before force-killing the app,
     # so queued events can be flushed (week 5).
     stop_grace_period: 30s
