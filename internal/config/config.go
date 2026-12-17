@@ -16,6 +16,12 @@ type Config struct {
 	BatchSize      int
 	FlushInterval  time.Duration
 	DataDir        string
+
+	// Storage is where batches are saved: "file" (JSONL in DataDir) or "postgres".
+	Storage          string
+	DatabaseURL      string
+	DBMaxConnections int
+	InsertStrategy   string // "copy" or "unnest"
 }
 
 // Load reads settings from environment variables, using defaults when unset.
@@ -25,6 +31,9 @@ func Load() (Config, error) {
 
 	cfg.Port = getString("APP_PORT", "8080")
 	cfg.DataDir = getString("DATA_DIR", "data")
+	cfg.Storage = getString("STORAGE", "file")
+	cfg.DatabaseURL = getString("DATABASE_URL", "")
+	cfg.InsertStrategy = getString("INSERT_STRATEGY", "copy")
 
 	if cfg.QueueCapacity, err = getInt("QUEUE_CAPACITY", 10000); err != nil {
 		return Config{}, err
@@ -42,12 +51,33 @@ func Load() (Config, error) {
 	if cfg.FlushInterval, err = getDuration("FLUSH_INTERVAL", 5*time.Second); err != nil {
 		return Config{}, err
 	}
+	if cfg.DBMaxConnections, err = getInt("DB_MAX_CONNECTIONS", 10); err != nil {
+		return Config{}, err
+	}
 
 	if cfg.QueueCapacity < 1 || cfg.WorkerCount < 1 || cfg.BatchSize < 1 {
 		return Config{}, fmt.Errorf("QUEUE_CAPACITY, WORKER_COUNT and BATCH_SIZE must be at least 1")
 	}
 	if cfg.FlushInterval <= 0 {
 		return Config{}, fmt.Errorf("FLUSH_INTERVAL must be greater than zero")
+	}
+
+	switch cfg.Storage {
+	case "file":
+	case "postgres":
+		if cfg.DatabaseURL == "" {
+			return Config{}, fmt.Errorf("DATABASE_URL is required when STORAGE is postgres")
+		}
+		// Each worker holds a connection while it saves a batch.
+		if cfg.DBMaxConnections < cfg.WorkerCount {
+			return Config{}, fmt.Errorf("DB_MAX_CONNECTIONS (%d) must be at least WORKER_COUNT (%d)",
+				cfg.DBMaxConnections, cfg.WorkerCount)
+		}
+		if cfg.InsertStrategy != "copy" && cfg.InsertStrategy != "unnest" {
+			return Config{}, fmt.Errorf("INSERT_STRATEGY must be copy or unnest, got %q", cfg.InsertStrategy)
+		}
+	default:
+		return Config{}, fmt.Errorf("STORAGE must be file or postgres, got %q", cfg.Storage)
 	}
 	return cfg, nil
 }
