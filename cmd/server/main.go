@@ -15,6 +15,7 @@ import (
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/config"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/logs"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/pipeline"
+	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/storage"
 )
 
 // Together these must stay under stop_grace_period in docker-compose.yml (30s),
@@ -30,8 +31,20 @@ func main() {
 		log.Fatalf("config: %v", err)
 	}
 
+	writer, err := storage.NewFileWriter(cfg.DataDir)
+	if err != nil {
+		log.Fatalf("storage: %v", err)
+	}
+
 	queue := pipeline.NewQueue(cfg.QueueCapacity, cfg.EnqueueTimeout)
-	workers := pipeline.StartWorkers(cfg.WorkerCount, queue)
+
+	// Cancelling writeCtx aborts saves still in progress if shutdown runs out of time.
+	writeCtx, cancelWrites := context.WithCancel(context.Background())
+	defer cancelWrites()
+	workers := pipeline.StartWorkers(writeCtx, cfg.WorkerCount, queue, writer, pipeline.WorkerConfig{
+		BatchSize:     cfg.BatchSize,
+		FlushInterval: cfg.FlushInterval,
+	})
 
 	go reportQueue(queue)
 
@@ -42,8 +55,8 @@ func main() {
 	logs.NewHandler(queue).Routes(mux)
 
 	addr := ":" + cfg.Port
-	log.Printf("listening on %s with %d workers, queue capacity %d",
-		addr, cfg.WorkerCount, cfg.QueueCapacity)
+	log.Printf("listening on %s with %d workers, queue capacity %d, batches of %d or every %s, saving to %s",
+		addr, cfg.WorkerCount, cfg.QueueCapacity, cfg.BatchSize, cfg.FlushInterval, cfg.DataDir)
 
 	// ctx is cancelled by Ctrl+C or by SIGTERM, which `docker stop` sends.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -58,12 +71,13 @@ func main() {
 
 	<-ctx.Done()
 	stop() // a second Ctrl+C now quits immediately
-	shutdown(srv, queue, workers)
+	shutdown(srv, queue, workers, cancelWrites)
 }
 
 // shutdown stops the server without losing accepted events. The order matters:
-// finish open requests, close the queue, then let the workers empty it.
-func shutdown(srv *http.Server, queue *pipeline.Queue, workers *sync.WaitGroup) {
+// finish open requests, close the queue, then let the workers empty it and
+// save their last batches.
+func shutdown(srv *http.Server, queue *pipeline.Queue, workers *sync.WaitGroup, cancelWrites context.CancelFunc) {
 	log.Printf("shutting down, %d events waiting", queue.Len())
 
 	ctx, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
@@ -85,6 +99,7 @@ func shutdown(srv *http.Server, queue *pipeline.Queue, workers *sync.WaitGroup) 
 		log.Println("shutdown complete, queue is empty")
 	case <-time.After(drainTimeout):
 		log.Printf("shutdown timed out, %d waiting events lost", queue.Len())
+		cancelWrites()
 	}
 }
 
