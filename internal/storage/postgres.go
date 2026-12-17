@@ -1,1 +1,162 @@
 package storage
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/logs"
+)
+
+// InsertStrategy is how a batch gets into the logs table. Both are safe to
+// retry: an event whose ID is already stored is skipped, not duplicated.
+type InsertStrategy string
+
+const (
+	// StrategyCopy copies the batch into a temporary table with COPY, then
+	// inserts from there. Close to raw COPY speed. The default.
+	StrategyCopy InsertStrategy = "copy"
+
+	// StrategyUnnest sends the batch as seven arrays in one INSERT statement.
+	StrategyUnnest InsertStrategy = "unnest"
+)
+
+// columns is the order every strategy writes in.
+var columns = []string{"id", "service_name", "severity", "message", "metadata", "event_timestamp", "ingested_at"}
+
+// PostgresWriter saves batches to the logs table.
+type PostgresWriter struct {
+	pool     *pgxpool.Pool
+	strategy InsertStrategy
+}
+
+// NewPostgresWriter connects to the database and checks it can be reached.
+// maxConns caps the pool; give it at least one connection per worker.
+func NewPostgresWriter(ctx context.Context, url string, maxConns int, strategy InsertStrategy) (*PostgresWriter, error) {
+	if strategy != StrategyCopy && strategy != StrategyUnnest {
+		return nil, fmt.Errorf("unknown insert strategy %q", strategy)
+	}
+
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		return nil, fmt.Errorf("parsing database URL: %w", err)
+	}
+	cfg.MaxConns = int32(maxConns)
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("creating connection pool: %w", err)
+	}
+
+	// The pool connects lazily, so ping now to fail at startup, not on the first batch.
+	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := pool.Ping(pingCtx); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("connecting to database: %w", err)
+	}
+
+	return &PostgresWriter{pool: pool, strategy: strategy}, nil
+}
+
+// Close waits for borrowed connections to be returned, then closes them all.
+func (p *PostgresWriter) Close() { p.pool.Close() }
+
+// WriteBatch saves the whole batch in one transaction: either every new event
+// is stored, or none is.
+func (p *PostgresWriter) WriteBatch(ctx context.Context, batch []logs.LogEvent) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	if p.strategy == StrategyUnnest {
+		return p.writeUnnest(ctx, batch)
+	}
+	return p.writeCopy(ctx, batch)
+}
+
+func (p *PostgresWriter) writeCopy(ctx context.Context, batch []logs.LogEvent) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("beginning transaction: %w", err)
+	}
+	defer tx.Rollback(ctx) // does nothing once committed
+
+	// COPY is the fastest way in, but it fails the whole batch on a single
+	// duplicate ID. Copying into a staging table first lets the final INSERT
+	// skip duplicates instead.
+	if _, err := tx.Exec(ctx,
+		`CREATE TEMP TABLE logs_stage (LIKE logs INCLUDING DEFAULTS) ON COMMIT DROP`); err != nil {
+		return fmt.Errorf("creating staging table: %w", err)
+	}
+
+	_, err = tx.CopyFrom(ctx, pgx.Identifier{"logs_stage"}, columns,
+		pgx.CopyFromSlice(len(batch), func(i int) ([]any, error) {
+			e := batch[i]
+			return []any{e.ID, e.ServiceName, string(e.Severity), e.Message,
+				metadataOrEmpty(e.Metadata), e.EventTimestamp, e.IngestedAt}, nil
+		}))
+	if err != nil {
+		return fmt.Errorf("copying batch: %w", err)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO logs (id, service_name, severity, message, metadata, event_timestamp, ingested_at)
+		SELECT id, service_name, severity, message, metadata, event_timestamp, ingested_at
+		FROM logs_stage
+		ON CONFLICT (id) DO NOTHING`); err != nil {
+		return fmt.Errorf("inserting from staging table: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("committing batch: %w", err)
+	}
+	return nil
+}
+
+func (p *PostgresWriter) writeUnnest(ctx context.Context, batch []logs.LogEvent) error {
+	n := len(batch)
+	ids := make([]string, n)
+	services := make([]string, n)
+	severities := make([]string, n)
+	messages := make([]string, n)
+	metadata := make([]string, n)
+	eventTimes := make([]time.Time, n)
+	ingestedTimes := make([]time.Time, n)
+
+	for i, e := range batch {
+		md, err := json.Marshal(metadataOrEmpty(e.Metadata))
+		if err != nil {
+			return fmt.Errorf("encoding metadata of event %s: %w", e.ID, err)
+		}
+		ids[i], services[i], severities[i], messages[i], metadata[i] =
+			e.ID, e.ServiceName, string(e.Severity), e.Message, string(md)
+		eventTimes[i], ingestedTimes[i] = e.EventTimestamp, e.IngestedAt
+	}
+
+	// Seven array parameters, whatever the batch size. Listing rows as
+	// VALUES ($1, $2, ...) would hit Postgres's limit of 65,535 parameters
+	// at about 9,000 rows.
+	_, err := p.pool.Exec(ctx, `
+		INSERT INTO logs (id, service_name, severity, message, metadata, event_timestamp, ingested_at)
+		SELECT id::uuid, service_name, severity, message, metadata::jsonb, event_timestamp, ingested_at
+		FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::timestamptz[], $7::timestamptz[])
+			AS t(id, service_name, severity, message, metadata, event_timestamp, ingested_at)
+		ON CONFLICT (id) DO NOTHING`,
+		ids, services, severities, messages, metadata, eventTimes, ingestedTimes)
+	if err != nil {
+		return fmt.Errorf("inserting batch: %w", err)
+	}
+	return nil
+}
+
+// metadataOrEmpty stores missing metadata as {} to match the column's NOT NULL default.
+func metadataOrEmpty(m map[string]any) map[string]any {
+	if m == nil {
+		return map[string]any{}
+	}
+	return m
+}
