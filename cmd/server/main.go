@@ -31,7 +31,7 @@ func main() {
 		log.Fatalf("config: %v", err)
 	}
 
-	writer, err := storage.NewFileWriter(cfg.DataDir)
+	writer, closeStorage, err := openStorage(cfg)
 	if err != nil {
 		log.Fatalf("storage: %v", err)
 	}
@@ -55,8 +55,8 @@ func main() {
 	logs.NewHandler(queue).Routes(mux)
 
 	addr := ":" + cfg.Port
-	log.Printf("listening on %s with %d workers, queue capacity %d, batches of %d or every %s, saving to %s",
-		addr, cfg.WorkerCount, cfg.QueueCapacity, cfg.BatchSize, cfg.FlushInterval, cfg.DataDir)
+	log.Printf("listening on %s with %d workers, queue capacity %d, batches of %d or every %s",
+		addr, cfg.WorkerCount, cfg.QueueCapacity, cfg.BatchSize, cfg.FlushInterval)
 
 	// ctx is cancelled by Ctrl+C or by SIGTERM, which `docker stop` sends.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -72,6 +72,28 @@ func main() {
 	<-ctx.Done()
 	stop() // a second Ctrl+C now quits immediately
 	shutdown(srv, queue, workers, cancelWrites)
+	closeStorage() // only after the workers have finished saving
+}
+
+// openStorage builds the writer that cfg.Storage asks for, and a function
+// that releases it.
+func openStorage(cfg config.Config) (pipeline.BatchWriter, func(), error) {
+	if cfg.Storage == "postgres" {
+		w, err := storage.NewPostgresWriter(context.Background(), cfg.DatabaseURL,
+			cfg.DBMaxConnections, storage.InsertStrategy(cfg.InsertStrategy))
+		if err != nil {
+			return nil, nil, err
+		}
+		log.Printf("saving to postgres (%s inserts, up to %d connections)", cfg.InsertStrategy, cfg.DBMaxConnections)
+		return w, w.Close, nil
+	}
+
+	w, err := storage.NewFileWriter(cfg.DataDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	log.Printf("saving to JSONL files in %s", cfg.DataDir)
+	return w, func() {}, nil
 }
 
 // shutdown stops the server without losing accepted events. The order matters:
