@@ -13,6 +13,9 @@ type Config struct {
 	QueueCapacity  int
 	WorkerCount    int
 	EnqueueTimeout time.Duration
+	BatchSize      int
+	FlushInterval  time.Duration
+	DataDir        string
 }
 
 // Load reads settings from environment variables, using defaults when unset.
@@ -21,6 +24,7 @@ func Load() (Config, error) {
 	var err error
 
 	cfg.Port = getString("APP_PORT", "8080")
+	cfg.DataDir = getString("DATA_DIR", "data")
 
 	if cfg.QueueCapacity, err = getInt("QUEUE_CAPACITY", 10000); err != nil {
 		return Config{}, err
@@ -32,8 +36,18 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
-	if cfg.QueueCapacity < 1 || cfg.WorkerCount < 1 {
-		return Config{}, fmt.Errorf("QUEUE_CAPACITY and WORKER_COUNT must be at least 1")
+	if cfg.BatchSize, err = getInt("BATCH_SIZE", 500); err != nil {
+		return Config{}, err
+	}
+	if cfg.FlushInterval, err = getDuration("FLUSH_INTERVAL", 5*time.Second); err != nil {
+		return Config{}, err
+	}
+
+	if cfg.QueueCapacity < 1 || cfg.WorkerCount < 1 || cfg.BatchSize < 1 {
+		return Config{}, fmt.Errorf("QUEUE_CAPACITY, WORKER_COUNT and BATCH_SIZE must be at least 1")
+	}
+	if cfg.FlushInterval <= 0 {
+		return Config{}, fmt.Errorf("FLUSH_INTERVAL must be greater than zero")
 	}
 	return cfg, nil
 }
