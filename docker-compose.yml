@@ -29,6 +29,9 @@ services:
       WORKER_COUNT: "4"
       BATCH_SIZE: "500"
       FLUSH_INTERVAL: "5s"
+      DATA_DIR: /data
+    volumes:
+      - ./data:/data # the JSONL files appear in ./data on your machine
     depends_on:
       postgres:
         condition: service_healthy # wait until Postgres accepts connections
