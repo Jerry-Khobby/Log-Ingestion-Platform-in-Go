@@ -32,7 +32,32 @@ func (e *LogEvent) Normalize() {
 	}
 }
 
-// Validate checks the required fields. It returns nil if the event is valid,
+const nulIssue = `must not contain the NUL character (\u0000)`
+
+// hasNUL reports whether a decoded JSON value contains a NUL character, in any
+// string or object key at any depth. Postgres can't store NUL, and a batch is
+// saved all or nothing, so one such event would fail every event saved with it.
+func hasNUL(v any) bool {
+	switch v := v.(type) {
+	case string:
+		return strings.ContainsRune(v, 0)
+	case []any:
+		for _, item := range v {
+			if hasNUL(item) {
+				return true
+			}
+		}
+	case map[string]any:
+		for key, item := range v {
+			if hasNUL(key) || hasNUL(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Validate checks every field. It returns nil if the event is valid,
 // or a *ValidationError listing every problem found.
 func (e *LogEvent) Validate() error {
 	var problems []FieldError
@@ -45,6 +70,8 @@ func (e *LogEvent) Validate() error {
 		add("service_name", "is required")
 	} else if len(e.ServiceName) > 100 {
 		add("service_name", "must be at most 100 characters")
+	} else if hasNUL(e.ServiceName) {
+		add("service_name", nulIssue)
 	}
 
 	if e.Severity == "" {
@@ -55,10 +82,20 @@ func (e *LogEvent) Validate() error {
 
 	if e.Message == "" {
 		add("message", "is required")
+	} else if hasNUL(e.Message) {
+		add("message", nulIssue)
+	}
+
+	if hasNUL(e.Metadata) {
+		add("metadata", nulIssue)
 	}
 
 	if e.EventTimestamp.IsZero() {
 		add("event_timestamp", "is required")
+	} else if y := e.EventTimestamp.UTC().Year(); y < 1 || y > 9999 {
+		// A time zone offset can push the year out of range. Go can't write
+		// such a time as JSON, so it would break reading the event back.
+		add("event_timestamp", "must be between the years 1 and 9999 in UTC")
 	}
 
 	if len(problems) > 0 {
