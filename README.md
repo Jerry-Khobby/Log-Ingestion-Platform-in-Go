@@ -134,8 +134,45 @@ Severity must be one of `DEBUG`, `INFO`, `WARNING`, `ERROR`, `FATAL`.
 ### Read stored events
 
 ```bash
+# A filtered list, newest first
 curl "http://localhost:8080/api/v1/logs?service_name=payment-service&severity=ERROR"
+
+# One event
+curl http://localhost:8080/api/v1/logs/{event_id}
 ```
+
+An event can be read once its batch is saved, normally within `FLUSH_INTERVAL` (5 seconds). These endpoints need `STORAGE=postgres`.
+
+All list parameters are optional:
+
+| Parameter | Meaning |
+| --- | --- |
+| `service_name` | Exact service name |
+| `severity` | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `FATAL` |
+| `start_time`, `end_time` | RFC 3339 times compared with `event_timestamp`. The start is included and the end is not. At most 31 days apart when both are given |
+| `page` | Page number, from 1 (the default) |
+| `limit` | Events per page, 1 to 200 (default 50) |
+
+List response (`200 OK`):
+
+```json
+{
+  "data": [
+    {
+      "id": "generated-uuid",
+      "service_name": "payment-service",
+      "severity": "ERROR",
+      "message": "Payment processing failed",
+      "metadata": { "transaction_id": "TXN001", "amount": 250 },
+      "event_timestamp": "2026-12-10T10:30:00Z",
+      "ingested_at": "2026-12-10T10:30:01.5Z"
+    }
+  ],
+  "pagination": { "page": 1, "limit": 50, "total": 1 }
+}
+```
+
+Errors: `400 invalid_query` (with the problem parameters listed), `400 invalid_id`, `404 not_found`.
 
 ## Configuration
 
