@@ -2,33 +2,53 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"log"
+	"math/rand/v2"
 	"sync"
 	"time"
 
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/logs"
 )
 
-// BatchWriter saves a batch of events somewhere durable: a file today,
-// Postgres in week 5. Workers only know about this interface.
+// BatchWriter saves a batch of events somewhere durable: Postgres or a file.
+// Writing the same batch twice must be harmless, because batches are retried.
 type BatchWriter interface {
 	WriteBatch(ctx context.Context, batch []logs.LogEvent) error
 }
 
-// WorkerConfig says when a worker saves its batch.
+// DeadLetterStore keeps single events that the database will never accept,
+// along with the reason.
+type DeadLetterStore interface {
+	RecordDeadLetter(ctx context.Context, e logs.LogEvent, cause error) error
+}
+
+// Sinks are the places an event can end up. Every event reaches exactly one.
+type Sinks struct {
+	Writer      BatchWriter
+	DeadLetters DeadLetterStore // may be nil; its events then go to Failed
+	Failed      BatchWriter     // used when Writer is unreachable, so it mustn't depend on the database
+}
+
+// WorkerConfig says when a worker saves its batch and how hard it tries.
 type WorkerConfig struct {
 	BatchSize     int           // save as soon as the batch holds this many events
 	FlushInterval time.Duration // save whatever is there at least this often
+
+	MaxAttempts    int // tries per write, including the first
+	RetryBaseDelay time.Duration
+	RetryMaxDelay  time.Duration
+	WriteTimeout   time.Duration // limit for one attempt
 }
 
 // StartWorkers launches n workers that read from the queue and save batches
-// through writer. The returned WaitGroup finishes once every worker has
+// through sinks. The returned WaitGroup finishes once every worker has
 // stopped, which happens after the queue is closed and empty.
-// Cancelling ctx aborts writes still in progress.
-func StartWorkers(ctx context.Context, n int, q *Queue, writer BatchWriter, cfg WorkerConfig) *sync.WaitGroup {
+// Cancelling ctx aborts writes and retries; what is left goes to sinks.Failed.
+func StartWorkers(ctx context.Context, n int, q *Queue, sinks Sinks, cfg WorkerConfig) *sync.WaitGroup {
 	var wg sync.WaitGroup
 	for i := 1; i <= n; i++ {
-		w := &Worker{id: i, writer: writer, cfg: cfg}
+		w := &Worker{id: i, sinks: sinks, cfg: cfg}
 		wg.Go(func() { w.Run(ctx, q.Events()) })
 	}
 	return &wg
@@ -37,9 +57,9 @@ func StartWorkers(ctx context.Context, n int, q *Queue, writer BatchWriter, cfg 
 // Worker collects events into a batch and saves it when the batch is full,
 // when the flush interval passes, or when the queue closes.
 type Worker struct {
-	id     int
-	writer BatchWriter
-	cfg    WorkerConfig
+	id    int
+	sinks Sinks
+	cfg   WorkerConfig
 }
 
 // Run processes events until in is closed and empty.
@@ -80,14 +100,80 @@ func (w *Worker) Run(ctx context.Context, in <-chan logs.LogEvent) {
 	}
 }
 
-// persist saves one batch. It never returns an error: there is no retry yet
-// (week 6), so a failed batch is logged as lost.
+// persist saves one batch. It never returns an error: an event that can't be
+// saved is recorded as a dead letter or in the failed store instead.
 func (w *Worker) persist(ctx context.Context, batch []logs.LogEvent, reason string) {
 	start := time.Now()
-	if err := w.writer.WriteBatch(ctx, batch); err != nil {
-		log.Printf("worker %d: LOST %d events (%s flush): %v", w.id, len(batch), reason, err)
+	saved := w.save(ctx, batch)
+	log.Printf("worker %d: saved %d of %d events (%s flush) in %s",
+		w.id, saved, len(batch), reason, time.Since(start).Round(time.Microsecond))
+}
+
+// save stores events and returns how many reached the database. If the database
+// rejects one of them, it splits the batch in half until the bad ones are alone.
+// A failed write stores nothing, so splitting never half-writes a batch.
+func (w *Worker) save(ctx context.Context, events []logs.LogEvent) int {
+	err := w.retry(ctx, func(ctx context.Context) error {
+		return w.sinks.Writer.WriteBatch(ctx, events)
+	})
+	if err == nil {
+		return len(events)
+	}
+	if classify(err) != permanentData {
+		w.recordFailed(events, err)
+		return 0
+	}
+	if len(events) == 1 {
+		w.recordDeadLetter(ctx, events[0], err)
+		return 0
+	}
+	mid := len(events) / 2
+	return w.save(ctx, events[:mid]) + w.save(ctx, events[mid:])
+}
+
+// retry calls write until it works, fails permanently, or runs out of attempts.
+func (w *Worker) retry(ctx context.Context, write func(context.Context) error) error {
+	for attempt := 0; ; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, w.cfg.WriteTimeout)
+		err := write(attemptCtx)
+		cancel()
+		if err == nil || classify(err) != transient || attempt+1 >= w.cfg.MaxAttempts || ctx.Err() != nil {
+			return err
+		}
+
+		delay := backoff(attempt, w.cfg.RetryBaseDelay, w.cfg.RetryMaxDelay, rand.Int64N)
+		log.Printf("worker %d: attempt %d of %d failed, retrying in %s: %v",
+			w.id, attempt+1, w.cfg.MaxAttempts, delay.Round(time.Millisecond), err)
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done(): // shutting down: don't wait out the delay
+			return err
+		}
+	}
+}
+
+// recordDeadLetter keeps one event the database rejected.
+func (w *Worker) recordDeadLetter(ctx context.Context, e logs.LogEvent, cause error) {
+	err := errors.New("no dead letter store")
+	if w.sinks.DeadLetters != nil {
+		err = w.retry(ctx, func(ctx context.Context) error {
+			return w.sinks.DeadLetters.RecordDeadLetter(ctx, e, cause)
+		})
+	}
+	if err != nil {
+		log.Printf("worker %d: could not record dead letter %s: %v", w.id, e.ID, err)
+		w.recordFailed([]logs.LogEvent{e}, cause)
 		return
 	}
-	log.Printf("worker %d: saved %d events (%s flush) in %s",
-		w.id, len(batch), reason, time.Since(start).Round(time.Microsecond))
+	log.Printf("worker %d: event %s was rejected and recorded as a dead letter: %v", w.id, e.ID, cause)
+}
+
+// recordFailed is the last resort. It ignores the worker's context on purpose:
+// after a shutdown timeout that is cancelled, and these events still need saving.
+func (w *Worker) recordFailed(events []logs.LogEvent, cause error) {
+	if err := w.sinks.Failed.WriteBatch(context.Background(), events); err != nil {
+		log.Printf("worker %d: LOST %d events: %v (first error: %v)", w.id, len(events), err, cause)
+		return
+	}
+	log.Printf("worker %d: gave up on %d events and wrote them to the failed-batch file: %v", w.id, len(events), cause)
 }

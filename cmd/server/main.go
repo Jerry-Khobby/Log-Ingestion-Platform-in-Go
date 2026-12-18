@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -23,6 +24,7 @@ import (
 const (
 	httpShutdownTimeout = 5 * time.Second
 	drainTimeout        = 20 * time.Second
+	abortTimeout        = 3 * time.Second // to write what is left to the failed-batch file
 )
 
 func main() {
@@ -31,19 +33,24 @@ func main() {
 		log.Fatalf("config: %v", err)
 	}
 
-	writer, reader, closeStorage, err := openStorage(cfg)
+	sinks, reader, closeStorage, err := openStorage(cfg)
 	if err != nil {
 		log.Fatalf("storage: %v", err)
 	}
 
 	queue := pipeline.NewQueue(cfg.QueueCapacity, cfg.EnqueueTimeout)
 
-	// Cancelling writeCtx aborts saves still in progress if shutdown runs out of time.
+	// Cancelling writeCtx aborts database writes if shutdown runs out of time.
+	// Workers then send everything left to the failed-batch file.
 	writeCtx, cancelWrites := context.WithCancel(context.Background())
 	defer cancelWrites()
-	workers := pipeline.StartWorkers(writeCtx, cfg.WorkerCount, queue, writer, pipeline.WorkerConfig{
-		BatchSize:     cfg.BatchSize,
-		FlushInterval: cfg.FlushInterval,
+	workers := pipeline.StartWorkers(writeCtx, cfg.WorkerCount, queue, sinks, pipeline.WorkerConfig{
+		BatchSize:      cfg.BatchSize,
+		FlushInterval:  cfg.FlushInterval,
+		MaxAttempts:    cfg.MaxAttempts,
+		RetryBaseDelay: cfg.RetryBaseDelay,
+		RetryMaxDelay:  cfg.RetryMaxDelay,
+		WriteTimeout:   cfg.DBWriteTimeout,
 	})
 
 	go reportQueue(queue)
@@ -82,23 +89,31 @@ func main() {
 
 // openStorage builds the storage that cfg.Storage asks for, and a function
 // that releases it. The reader is nil for file storage, which is write-only.
-func openStorage(cfg config.Config) (pipeline.BatchWriter, logs.LogReader, func(), error) {
+func openStorage(cfg config.Config) (pipeline.Sinks, logs.LogReader, func(), error) {
+	none := pipeline.Sinks{}
+
+	// Always a file, so batches still have somewhere to go when the database is down.
+	failed, err := storage.NewFileWriter(filepath.Join(cfg.DataDir, "failed"))
+	if err != nil {
+		return none, nil, nil, err
+	}
+
 	if cfg.Storage == "postgres" {
 		w, err := storage.NewPostgresWriter(context.Background(), cfg.DatabaseURL,
 			cfg.DBMaxConnections, storage.InsertStrategy(cfg.InsertStrategy))
 		if err != nil {
-			return nil, nil, nil, err
+			return none, nil, nil, err
 		}
 		log.Printf("saving to postgres (%s inserts, up to %d connections)", cfg.InsertStrategy, cfg.DBMaxConnections)
-		return w, w.Reader(), w.Close, nil
+		return pipeline.Sinks{Writer: w, DeadLetters: w, Failed: failed}, w.Reader(), w.Close, nil
 	}
 
 	w, err := storage.NewFileWriter(cfg.DataDir)
 	if err != nil {
-		return nil, nil, nil, err
+		return none, nil, nil, err
 	}
 	log.Printf("saving to JSONL files in %s", cfg.DataDir)
-	return w, nil, func() {}, nil
+	return pipeline.Sinks{Writer: w, Failed: failed}, nil, func() {}, nil
 }
 
 // shutdown stops the server without losing accepted events. The order matters:
@@ -125,8 +140,14 @@ func shutdown(srv *http.Server, queue *pipeline.Queue, workers *sync.WaitGroup, 
 	case <-done:
 		log.Println("shutdown complete, queue is empty")
 	case <-time.After(drainTimeout):
-		log.Printf("shutdown timed out, %d waiting events lost", queue.Len())
+		log.Printf("shutdown is taking too long, sending %d waiting events to the failed-batch file", queue.Len())
 		cancelWrites()
+		select {
+		case <-done:
+			log.Println("shutdown complete, queue is empty")
+		case <-time.After(abortTimeout):
+			log.Printf("shutdown timed out, %d waiting events lost", queue.Len())
+		}
 	}
 }
 

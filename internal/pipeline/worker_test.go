@@ -44,7 +44,7 @@ func event(i int) logs.LogEvent {
 // startOne runs a single worker on a fresh queue.
 func startOne(w *fakeWriter, cfg WorkerConfig) (*Queue, *sync.WaitGroup) {
 	q := NewQueue(1000, time.Second)
-	return q, StartWorkers(context.Background(), 1, q, w, cfg)
+	return q, StartWorkers(context.Background(), 1, q, Sinks{Writer: w}, cfg)
 }
 
 func enqueue(t *testing.T, q *Queue, from, to int) {
@@ -61,7 +61,7 @@ func equal(a, b []int) bool { return fmt.Sprint(a) == fmt.Sprint(b) }
 func TestSizeFlush(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := &fakeWriter{}
-		q, wg := startOne(w, WorkerConfig{BatchSize: 3, FlushInterval: time.Hour})
+		q, wg := startOne(w, WorkerConfig{WriteTimeout: time.Minute, BatchSize: 3, FlushInterval: time.Hour})
 
 		enqueue(t, q, 0, 7)
 		synctest.Wait() // let the worker take everything it can
@@ -82,7 +82,7 @@ func TestSizeFlush(t *testing.T) {
 func TestTimerFlushesPartialBatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := &fakeWriter{}
-		q, wg := startOne(w, WorkerConfig{BatchSize: 500, FlushInterval: 5 * time.Second})
+		q, wg := startOne(w, WorkerConfig{WriteTimeout: time.Minute, BatchSize: 500, FlushInterval: 5 * time.Second})
 
 		enqueue(t, q, 0, 3)
 		time.Sleep(4 * time.Second) // fake clock: returns instantly
@@ -105,7 +105,7 @@ func TestTimerFlushesPartialBatch(t *testing.T) {
 func TestShutdownFlushesPartialBatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := &fakeWriter{}
-		q, wg := startOne(w, WorkerConfig{BatchSize: 500, FlushInterval: time.Hour})
+		q, wg := startOne(w, WorkerConfig{WriteTimeout: time.Minute, BatchSize: 500, FlushInterval: time.Hour})
 
 		enqueue(t, q, 0, 3)
 		q.Close()
@@ -123,7 +123,7 @@ func TestConcurrentProducersNoLossNoDupes(t *testing.T) {
 
 	w := &fakeWriter{delay: time.Millisecond}
 	q := NewQueue(500, 5*time.Second)
-	wg := StartWorkers(context.Background(), 8, q, w, WorkerConfig{BatchSize: 50, FlushInterval: 10 * time.Millisecond})
+	wg := StartWorkers(context.Background(), 8, q, Sinks{Writer: w}, WorkerConfig{WriteTimeout: time.Minute, BatchSize: 50, FlushInterval: 10 * time.Millisecond})
 
 	var send sync.WaitGroup
 	for s := range senders {
