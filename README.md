@@ -40,7 +40,10 @@ Everything runs on your own machine at no cost.
 
 ```text
 log-ingestion/
-├── cmd/server/main.go     # entry point: wires everything together
+├── cmd/
+│   ├── server/            # entry point: wires everything together
+│   ├── replay/            # loads failed-batch files back into Postgres
+│   └── producer/          # sends fake events for testing
 ├── internal/
 │   ├── config/            # reads settings from environment variables
 │   ├── logs/              # LogEvent type, validation, HTTP handlers
@@ -198,18 +201,28 @@ Settings come from environment variables:
 | `RETRY_MAX_DELAY` | `5s` | Upper limit for that wait |
 | `DB_WRITE_TIMEOUT` | `10s` | Time limit for one write attempt |
 
-### When a batch can't be saved
-
-- **Temporary errors** (database down, timeouts, deadlocks) are retried with a growing random delay.
-- **If retries run out**, the batch is appended to `DATA_DIR/failed/logs-YYYY-MM-DD.jsonl`, one event per line.
-- **If PostgreSQL rejects an event**, the batch is split to find it. The good events are saved, and the bad one goes to the `dead_letters` table with the reason.
-
 When running with `go run`, the database is at `localhost`:
 
 ```bash
 export STORAGE=postgres
 export DATABASE_URL="postgres://logs:logs@localhost:5432/logs?sslmode=disable"
 ```
+
+### When a batch can't be saved
+
+- **Temporary errors** (database down, timeouts, deadlocks) are retried with a growing random delay.
+- **If retries run out**, the batch is appended to `DATA_DIR/failed/logs-YYYY-MM-DD.jsonl`, one event per line.
+- **If PostgreSQL rejects an event**, the batch is split to find it. The good events are saved, and the bad one goes to the `dead_letters` table with the reason.
+
+Once the database is back, load the failed files with `replay`. It uses the same settings as the server:
+
+```bash
+export DATABASE_URL="postgres://logs:logs@localhost:5432/logs?sslmode=disable"
+go run ./cmd/replay                                         # everything in DATA_DIR/failed
+go run ./cmd/replay data/failed/logs-2026-12-18.jsonl       # or just some files
+```
+
+Running it twice is safe, because events already stored are skipped. It never changes the files; delete them yourself once it reports that every event is stored. If the server is running, it may still be adding to today's file, so keep that one until the next day.
 
 ## Running tests
 
