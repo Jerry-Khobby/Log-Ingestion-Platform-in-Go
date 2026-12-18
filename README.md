@@ -131,6 +131,8 @@ Required fields: `service_name`, `severity`, `message`, `event_timestamp`. `meta
 
 Severity must be one of `DEBUG`, `INFO`, `WARNING`, `ERROR`, `FATAL`.
 
+Text fields, including keys and values inside `metadata`, must not contain the NUL character (`\u0000`), because PostgreSQL can't store it.
+
 ### Read stored events
 
 ```bash
