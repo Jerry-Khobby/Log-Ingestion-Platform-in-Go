@@ -28,6 +28,19 @@ func TestValidate(t *testing.T) {
 		{"unknown severity", func(e *LogEvent) { e.Severity = "CRITICAL" }, "severity"},
 		{"missing message", func(e *LogEvent) { e.Message = "" }, "message"},
 		{"missing timestamp", func(e *LogEvent) { e.EventTimestamp = time.Time{} }, "event_timestamp"},
+		{"year 10000 in UTC", func(e *LogEvent) {
+			e.EventTimestamp = time.Date(9999, 12, 31, 23, 0, 0, 0, time.FixedZone("", -10*60*60))
+		}, "event_timestamp"},
+		{"NUL in service name", func(e *LogEvent) { e.ServiceName = "a\x00b" }, "service_name"},
+		{"NUL in message", func(e *LogEvent) { e.Message = "a\x00b" }, "message"},
+		{"NUL in metadata value", func(e *LogEvent) { e.Metadata = map[string]any{"k": "a\x00b"} }, "metadata"},
+		{"NUL in metadata key", func(e *LogEvent) { e.Metadata = map[string]any{"a\x00b": 1.0} }, "metadata"},
+		{"NUL deep in metadata", func(e *LogEvent) {
+			e.Metadata = map[string]any{"list": []any{1.0, map[string]any{"k": "\x00"}}}
+		}, "metadata"},
+		{"ordinary nested metadata", func(e *LogEvent) {
+			e.Metadata = map[string]any{"list": []any{"x", nil, true, map[string]any{"k": 1.0}}}
+		}, ""},
 	}
 
 	for _, tt := range tests {
