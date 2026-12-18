@@ -48,7 +48,7 @@ type WorkerConfig struct {
 func StartWorkers(ctx context.Context, n int, q *Queue, sinks Sinks, cfg WorkerConfig) *sync.WaitGroup {
 	var wg sync.WaitGroup
 	for i := 1; i <= n; i++ {
-		w := &Worker{id: i, sinks: sinks, cfg: cfg}
+		w := NewWorker(i, sinks, cfg)
 		wg.Go(func() { w.Run(ctx, q.Events()) })
 	}
 	return &wg
@@ -60,6 +60,11 @@ type Worker struct {
 	id    int
 	sinks Sinks
 	cfg   WorkerConfig
+}
+
+// NewWorker builds a worker. id only identifies it in the logs.
+func NewWorker(id int, sinks Sinks, cfg WorkerConfig) *Worker {
+	return &Worker{id: id, sinks: sinks, cfg: cfg}
 }
 
 // Run processes events until in is closed and empty.
@@ -104,15 +109,15 @@ func (w *Worker) Run(ctx context.Context, in <-chan logs.LogEvent) {
 // saved is recorded as a dead letter or in the failed store instead.
 func (w *Worker) persist(ctx context.Context, batch []logs.LogEvent, reason string) {
 	start := time.Now()
-	saved := w.save(ctx, batch)
+	saved := w.Save(ctx, batch)
 	log.Printf("worker %d: saved %d of %d events (%s flush) in %s",
 		w.id, saved, len(batch), reason, time.Since(start).Round(time.Microsecond))
 }
 
-// save stores events and returns how many reached the database. If the database
+// Save stores events and returns how many reached the database. If the database
 // rejects one of them, it splits the batch in half until the bad ones are alone.
 // A failed write stores nothing, so splitting never half-writes a batch.
-func (w *Worker) save(ctx context.Context, events []logs.LogEvent) int {
+func (w *Worker) Save(ctx context.Context, events []logs.LogEvent) int {
 	err := w.retry(ctx, func(ctx context.Context) error {
 		return w.sinks.Writer.WriteBatch(ctx, events)
 	})
@@ -128,7 +133,7 @@ func (w *Worker) save(ctx context.Context, events []logs.LogEvent) int {
 		return 0
 	}
 	mid := len(events) / 2
-	return w.save(ctx, events[:mid]) + w.save(ctx, events[mid:])
+	return w.Save(ctx, events[:mid]) + w.Save(ctx, events[mid:])
 }
 
 // retry calls write until it works, fails permanently, or runs out of attempts.
@@ -175,5 +180,5 @@ func (w *Worker) recordFailed(events []logs.LogEvent, cause error) {
 		log.Printf("worker %d: LOST %d events: %v (first error: %v)", w.id, len(events), err, cause)
 		return
 	}
-	log.Printf("worker %d: gave up on %d events and wrote them to the failed-batch file: %v", w.id, len(events), cause)
+	log.Printf("worker %d: gave up on %d events, keeping them as failed: %v", w.id, len(events), cause)
 }
