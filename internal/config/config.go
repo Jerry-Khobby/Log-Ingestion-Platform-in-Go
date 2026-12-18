@@ -17,6 +17,11 @@ type Config struct {
 	FlushInterval  time.Duration
 	DataDir        string
 
+	MaxAttempts    int // tries per database write, including the first
+	RetryBaseDelay time.Duration
+	RetryMaxDelay  time.Duration
+	DBWriteTimeout time.Duration
+
 	// Storage is where batches are saved: "file" (JSONL in DataDir) or "postgres".
 	Storage          string
 	DatabaseURL      string
@@ -51,6 +56,18 @@ func Load() (Config, error) {
 	if cfg.FlushInterval, err = getDuration("FLUSH_INTERVAL", 5*time.Second); err != nil {
 		return Config{}, err
 	}
+	if cfg.MaxAttempts, err = getInt("MAX_ATTEMPTS", 4); err != nil {
+		return Config{}, err
+	}
+	if cfg.RetryBaseDelay, err = getDuration("RETRY_BASE_DELAY", 200*time.Millisecond); err != nil {
+		return Config{}, err
+	}
+	if cfg.RetryMaxDelay, err = getDuration("RETRY_MAX_DELAY", 5*time.Second); err != nil {
+		return Config{}, err
+	}
+	if cfg.DBWriteTimeout, err = getDuration("DB_WRITE_TIMEOUT", 10*time.Second); err != nil {
+		return Config{}, err
+	}
 	if cfg.DBMaxConnections, err = getInt("DB_MAX_CONNECTIONS", 10); err != nil {
 		return Config{}, err
 	}
@@ -60,6 +77,15 @@ func Load() (Config, error) {
 	}
 	if cfg.FlushInterval <= 0 {
 		return Config{}, fmt.Errorf("FLUSH_INTERVAL must be greater than zero")
+	}
+	if cfg.MaxAttempts < 1 || cfg.MaxAttempts > 10 {
+		return Config{}, fmt.Errorf("MAX_ATTEMPTS must be from 1 to 10")
+	}
+	if cfg.RetryBaseDelay <= 0 || cfg.RetryMaxDelay < cfg.RetryBaseDelay {
+		return Config{}, fmt.Errorf("RETRY_BASE_DELAY must be greater than zero and at most RETRY_MAX_DELAY")
+	}
+	if cfg.DBWriteTimeout <= 0 {
+		return Config{}, fmt.Errorf("DB_WRITE_TIMEOUT must be greater than zero")
 	}
 
 	switch cfg.Storage {
