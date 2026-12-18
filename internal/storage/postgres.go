@@ -3,10 +3,12 @@ package storage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/logs"
@@ -149,6 +151,25 @@ func (p *PostgresWriter) writeUnnest(ctx context.Context, batch []logs.LogEvent)
 		ids, services, severities, messages, metadata, eventTimes, ingestedTimes)
 	if err != nil {
 		return fmt.Errorf("inserting batch: %w", err)
+	}
+	return nil
+}
+
+// RecordDeadLetter keeps an event that the logs table rejected, and why.
+func (p *PostgresWriter) RecordDeadLetter(ctx context.Context, e logs.LogEvent, cause error) error {
+	event, err := json.Marshal(e)
+	if err != nil {
+		return fmt.Errorf("encoding dead letter %s: %w", e.ID, err)
+	}
+	code := "unknown"
+	var pgErr *pgconn.PgError
+	if errors.As(cause, &pgErr) {
+		code = pgErr.Code
+	}
+	if _, err := p.pool.Exec(ctx,
+		`INSERT INTO dead_letters (error_code, error, event) VALUES ($1, $2, $3::text::json)`,
+		code, cause.Error(), string(event)); err != nil {
+		return fmt.Errorf("inserting dead letter: %w", err)
 	}
 	return nil
 }
