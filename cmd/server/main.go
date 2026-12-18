@@ -31,7 +31,7 @@ func main() {
 		log.Fatalf("config: %v", err)
 	}
 
-	writer, closeStorage, err := openStorage(cfg)
+	writer, reader, closeStorage, err := openStorage(cfg)
 	if err != nil {
 		log.Fatalf("storage: %v", err)
 	}
@@ -53,6 +53,11 @@ func main() {
 		fmt.Fprintln(w, "ok")
 	})
 	logs.NewHandler(queue).Routes(mux)
+	if reader != nil {
+		logs.NewReadHandler(reader).Routes(mux)
+	} else {
+		log.Println("GET /api/v1/logs is off: reading events back needs STORAGE=postgres")
+	}
 
 	addr := ":" + cfg.Port
 	log.Printf("listening on %s with %d workers, queue capacity %d, batches of %d or every %s",
@@ -75,25 +80,25 @@ func main() {
 	closeStorage() // only after the workers have finished saving
 }
 
-// openStorage builds the writer that cfg.Storage asks for, and a function
-// that releases it.
-func openStorage(cfg config.Config) (pipeline.BatchWriter, func(), error) {
+// openStorage builds the storage that cfg.Storage asks for, and a function
+// that releases it. The reader is nil for file storage, which is write-only.
+func openStorage(cfg config.Config) (pipeline.BatchWriter, logs.LogReader, func(), error) {
 	if cfg.Storage == "postgres" {
 		w, err := storage.NewPostgresWriter(context.Background(), cfg.DatabaseURL,
 			cfg.DBMaxConnections, storage.InsertStrategy(cfg.InsertStrategy))
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		log.Printf("saving to postgres (%s inserts, up to %d connections)", cfg.InsertStrategy, cfg.DBMaxConnections)
-		return w, w.Close, nil
+		return w, w.Reader(), w.Close, nil
 	}
 
 	w, err := storage.NewFileWriter(cfg.DataDir)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	log.Printf("saving to JSONL files in %s", cfg.DataDir)
-	return w, func() {}, nil
+	return w, nil, func() {}, nil
 }
 
 // shutdown stops the server without losing accepted events. The order matters:
