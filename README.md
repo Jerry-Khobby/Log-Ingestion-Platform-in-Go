@@ -193,6 +193,16 @@ Settings come from environment variables:
 | `WORKER_COUNT` | `4` | Number of worker goroutines |
 | `BATCH_SIZE` | `500` | Events per batch before a flush |
 | `FLUSH_INTERVAL` | `5s` | Flush a partial batch after this long |
+| `MAX_ATTEMPTS` | `4` | Tries per database write, including the first (1 to 10) |
+| `RETRY_BASE_DELAY` | `200ms` | Longest wait before the first retry; doubles each time |
+| `RETRY_MAX_DELAY` | `5s` | Upper limit for that wait |
+| `DB_WRITE_TIMEOUT` | `10s` | Time limit for one write attempt |
+
+### When a batch can't be saved
+
+- **Temporary errors** (database down, timeouts, deadlocks) are retried with a growing random delay.
+- **If retries run out**, the batch is appended to `DATA_DIR/failed/logs-YYYY-MM-DD.jsonl`, one event per line.
+- **If PostgreSQL rejects an event**, the batch is split to find it. The good events are saved, and the bad one goes to the `dead_letters` table with the reason.
 
 When running with `go run`, the database is at `localhost`:
 
