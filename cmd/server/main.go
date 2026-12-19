@@ -39,6 +39,9 @@ func main() {
 		log.Fatalf("storage: %v", err)
 	}
 
+	failedBatches := pipeline.NewFailedBatches(cfg.FailedBatchCapacity)
+	store.sinks.History = failedBatches
+
 	queue := pipeline.NewQueue(cfg.QueueCapacity, cfg.EnqueueTimeout)
 
 	// Cancelling writeCtx aborts database writes if shutdown runs out of time.
@@ -64,6 +67,7 @@ func main() {
 		return float64(queue.Len()) / float64(queue.Cap())
 	})
 	mux.Handle("GET /ready", readiness)
+	mux.Handle("GET /api/v1/failed-batches", failedBatches)
 	logs.NewHandler(queue).Routes(mux)
 	if store.reader != nil {
 		logs.NewReadHandler(store.reader).Routes(mux)
