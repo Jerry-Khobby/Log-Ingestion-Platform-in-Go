@@ -22,6 +22,9 @@ type Config struct {
 	RetryMaxDelay  time.Duration
 	DBWriteTimeout time.Duration
 
+	// FailedBatchCapacity is how many failed batches the API can list.
+	FailedBatchCapacity int
+
 	// ShutdownDelay keeps the server answering, but not ready, before it stops.
 	ShutdownDelay time.Duration
 
@@ -71,6 +74,9 @@ func Load() (Config, error) {
 	if cfg.DBWriteTimeout, err = getDuration("DB_WRITE_TIMEOUT", 10*time.Second); err != nil {
 		return Config{}, err
 	}
+	if cfg.FailedBatchCapacity, err = getInt("FAILED_BATCH_CAPACITY", 100); err != nil {
+		return Config{}, err
+	}
 	if cfg.ShutdownDelay, err = getDuration("SHUTDOWN_DELAY", 0); err != nil {
 		return Config{}, err
 	}
@@ -89,6 +95,9 @@ func Load() (Config, error) {
 	}
 	if cfg.RetryBaseDelay <= 0 || cfg.RetryMaxDelay < cfg.RetryBaseDelay {
 		return Config{}, fmt.Errorf("RETRY_BASE_DELAY must be greater than zero and at most RETRY_MAX_DELAY")
+	}
+	if cfg.FailedBatchCapacity < 1 {
+		return Config{}, fmt.Errorf("FAILED_BATCH_CAPACITY must be at least 1")
 	}
 	if cfg.ShutdownDelay < 0 {
 		return Config{}, fmt.Errorf("SHUTDOWN_DELAY must not be negative")
