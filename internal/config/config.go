@@ -22,6 +22,9 @@ type Config struct {
 	RetryMaxDelay  time.Duration
 	DBWriteTimeout time.Duration
 
+	// ShutdownDelay keeps the server answering, but not ready, before it stops.
+	ShutdownDelay time.Duration
+
 	// Storage is where batches are saved: "file" (JSONL in DataDir) or "postgres".
 	Storage          string
 	DatabaseURL      string
@@ -68,6 +71,9 @@ func Load() (Config, error) {
 	if cfg.DBWriteTimeout, err = getDuration("DB_WRITE_TIMEOUT", 10*time.Second); err != nil {
 		return Config{}, err
 	}
+	if cfg.ShutdownDelay, err = getDuration("SHUTDOWN_DELAY", 0); err != nil {
+		return Config{}, err
+	}
 	if cfg.DBMaxConnections, err = getInt("DB_MAX_CONNECTIONS", 10); err != nil {
 		return Config{}, err
 	}
@@ -83,6 +89,9 @@ func Load() (Config, error) {
 	}
 	if cfg.RetryBaseDelay <= 0 || cfg.RetryMaxDelay < cfg.RetryBaseDelay {
 		return Config{}, fmt.Errorf("RETRY_BASE_DELAY must be greater than zero and at most RETRY_MAX_DELAY")
+	}
+	if cfg.ShutdownDelay < 0 {
+		return Config{}, fmt.Errorf("SHUTDOWN_DELAY must not be negative")
 	}
 	if cfg.DBWriteTimeout <= 0 {
 		return Config{}, fmt.Errorf("DB_WRITE_TIMEOUT must be greater than zero")
