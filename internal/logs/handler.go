@@ -13,6 +13,9 @@ import (
 
 const maxBodyBytes = 1 << 20 // 1 MiB
 
+// ErrShuttingDown is returned by an Enqueuer that has stopped accepting events.
+var ErrShuttingDown = errors.New("shutting down")
+
 // Enqueuer is anything that can accept an event for later processing.
 // In week 2 the real queue will satisfy this; for now main.go passes a stand-in.
 type Enqueuer interface {
@@ -76,6 +79,10 @@ func (h *Handler) createLog(w http.ResponseWriter, r *http.Request) {
 	// 5. Hand the event over for processing.
 	if err := h.queue.Enqueue(r.Context(), e); err != nil {
 		w.Header().Set("Retry-After", "1") // seconds
+		if errors.Is(err, ErrShuttingDown) {
+			writeError(w, http.StatusServiceUnavailable, "shutting_down", "the server is shutting down, try again shortly", nil)
+			return
+		}
 		writeError(w, http.StatusServiceUnavailable, "queue_full", "the server is busy, try again shortly", nil)
 		return
 	}

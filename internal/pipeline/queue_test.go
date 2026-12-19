@@ -47,6 +47,21 @@ func TestQueueFullReturns503(t *testing.T) {
 	}
 }
 
+func TestClosedQueueReturnsShuttingDown(t *testing.T) {
+	q := NewQueue(1, 10*time.Millisecond)
+	q.Close()
+	mux := http.NewServeMux()
+	logs.NewHandler(q).Routes(mux)
+
+	body := `{"service_name":"a","severity":"INFO","message":"m","event_timestamp":"2026-12-10T10:30:00Z"}`
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/logs", strings.NewReader(body)))
+
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"code":"shutting_down"`) {
+		t.Errorf("got %d %s, want 503 shutting_down", rec.Code, rec.Body)
+	}
+}
+
 func TestEnqueueAfterCloseIsSafe(t *testing.T) {
 	q := NewQueue(1, 10*time.Millisecond)
 	q.Close()

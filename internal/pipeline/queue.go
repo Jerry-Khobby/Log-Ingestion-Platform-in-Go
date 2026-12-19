@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 var ErrQueueFull = errors.New("queue is full")
 
 // ErrClosed is returned when an event arrives after the queue was closed.
-var ErrClosed = errors.New("queue is closed")
+var ErrClosed = fmt.Errorf("queue is closed: %w", logs.ErrShuttingDown)
 
 // Queue holds accepted events until a worker picks them up.
 type Queue struct {
