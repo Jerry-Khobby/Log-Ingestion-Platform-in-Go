@@ -28,6 +28,7 @@ type Sinks struct {
 	Writer      BatchWriter
 	DeadLetters DeadLetterStore // may be nil; its events then go to Failed
 	Failed      BatchWriter     // used when Writer is unreachable, so it mustn't depend on the database
+	History     *FailedBatches  // summaries of what went to Failed; may be nil
 }
 
 // WorkerConfig says when a worker saves its batch and how hard it tries.
@@ -176,7 +177,16 @@ func (w *Worker) recordDeadLetter(ctx context.Context, e logs.LogEvent, cause er
 // recordFailed is the last resort. It ignores the worker's context on purpose:
 // after a shutdown timeout that is cancelled, and these events still need saving.
 func (w *Worker) recordFailed(events []logs.LogEvent, cause error) {
-	if err := w.sinks.Failed.WriteBatch(context.Background(), events); err != nil {
+	err := w.sinks.Failed.WriteBatch(context.Background(), events)
+	if w.sinks.History != nil {
+		w.sinks.History.add(FailedBatch{
+			FailedAt:   time.Now().UTC(),
+			EventCount: len(events),
+			Error:      publicReason(cause),
+			InFile:     err == nil,
+		})
+	}
+	if err != nil {
 		log.Printf("worker %d: LOST %d events: %v (first error: %v)", w.id, len(events), err, cause)
 		return
 	}
