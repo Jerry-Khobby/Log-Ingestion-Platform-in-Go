@@ -46,6 +46,7 @@ log-ingestion/
 │   └── producer/          # sends fake events for testing
 ├── internal/
 │   ├── config/            # reads settings from environment variables
+│   ├── health/            # readiness check
 │   ├── logs/              # LogEvent type, validation, HTTP handlers
 │   ├── pipeline/          # buffered channel and batching workers
 │   └── storage/           # batch writers: JSON file and PostgreSQL
@@ -179,6 +180,18 @@ List response (`200 OK`):
 
 Errors: `400 invalid_query` (with the problem parameters listed), `400 invalid_id`, `404 not_found`.
 
+### Health checks
+
+- `GET /health` returns `200` whenever the process is running.
+- `GET /ready` returns `200` when the server can take traffic, and `503` when the database is unreachable or the server is shutting down:
+
+```json
+{
+  "status": "ready",
+  "checks": { "database": "ok", "shutting_down": false, "queue_utilisation": 0.12 }
+}
+```
+
 ## Configuration
 
 Settings come from environment variables:
@@ -200,6 +213,7 @@ Settings come from environment variables:
 | `RETRY_BASE_DELAY` | `200ms` | Longest wait before the first retry; doubles each time |
 | `RETRY_MAX_DELAY` | `5s` | Upper limit for that wait |
 | `DB_WRITE_TIMEOUT` | `10s` | Time limit for one write attempt |
+| `SHUTDOWN_DELAY` | `0s` | How long to keep answering with `/ready` at `503` before shutting down. If you set it, raise `stop_grace_period` in `docker-compose.yml` by the same amount |
 
 When running with `go run`, the database is at `localhost`:
 
