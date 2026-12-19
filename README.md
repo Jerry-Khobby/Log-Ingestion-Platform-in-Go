@@ -180,6 +180,30 @@ List response (`200 OK`):
 
 Errors: `400 invalid_query` (with the problem parameters listed), `400 invalid_id`, `404 not_found`.
 
+### List failed batches
+
+```bash
+curl http://localhost:8080/api/v1/failed-batches
+```
+
+Lists recent batches that couldn't be saved to the database, newest first:
+
+```json
+{
+  "data": [
+    {
+      "failed_at": "2026-12-19T21:40:00Z",
+      "event_count": 120,
+      "error": "storage is unavailable",
+      "in_file": true
+    }
+  ],
+  "total": 1
+}
+```
+
+`in_file` is `true` when the events are in `DATA_DIR/failed` and can be [replayed](#when-a-batch-cant-be-saved); `false` means they were lost. `total` counts every failed batch since the server started. The list is kept in memory, so it is empty after a restart and doesn't change after a replay. The full error is in the server log.
+
 ### Health checks
 
 - `GET /health` returns `200` whenever the process is running.
@@ -213,6 +237,7 @@ Settings come from environment variables:
 | `RETRY_BASE_DELAY` | `200ms` | Longest wait before the first retry; doubles each time |
 | `RETRY_MAX_DELAY` | `5s` | Upper limit for that wait |
 | `DB_WRITE_TIMEOUT` | `10s` | Time limit for one write attempt |
+| `FAILED_BATCH_CAPACITY` | `100` | How many recent failed batches `GET /api/v1/failed-batches` can list |
 | `SHUTDOWN_DELAY` | `0s` | How long to keep answering with `/ready` at `503` before shutting down. If you set it, raise `stop_grace_period` in `docker-compose.yml` by the same amount |
 
 When running with `go run`, the database is at `localhost`:
