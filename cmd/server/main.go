@@ -14,12 +14,13 @@ import (
 	"time"
 
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/config"
+	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/health"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/logs"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/pipeline"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/storage"
 )
 
-// Together these must stay under stop_grace_period in docker-compose.yml (30s),
+// Together with SHUTDOWN_DELAY these must stay under stop_grace_period in docker-compose.yml (30s),
 // or Docker kills the server before it has finished.
 const (
 	httpShutdownTimeout = 5 * time.Second
@@ -33,7 +34,7 @@ func main() {
 		log.Fatalf("config: %v", err)
 	}
 
-	sinks, reader, closeStorage, err := openStorage(cfg)
+	store, err := openStorage(cfg)
 	if err != nil {
 		log.Fatalf("storage: %v", err)
 	}
@@ -44,7 +45,7 @@ func main() {
 	// Workers then send everything left to the failed-batch file.
 	writeCtx, cancelWrites := context.WithCancel(context.Background())
 	defer cancelWrites()
-	workers := pipeline.StartWorkers(writeCtx, cfg.WorkerCount, queue, sinks, pipeline.WorkerConfig{
+	workers := pipeline.StartWorkers(writeCtx, cfg.WorkerCount, queue, store.sinks, pipeline.WorkerConfig{
 		BatchSize:      cfg.BatchSize,
 		FlushInterval:  cfg.FlushInterval,
 		MaxAttempts:    cfg.MaxAttempts,
@@ -59,9 +60,13 @@ func main() {
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "ok")
 	})
+	readiness := health.NewReadiness(store.ping, func() float64 {
+		return float64(queue.Len()) / float64(queue.Cap())
+	})
+	mux.Handle("GET /ready", readiness)
 	logs.NewHandler(queue).Routes(mux)
-	if reader != nil {
-		logs.NewReadHandler(reader).Routes(mux)
+	if store.reader != nil {
+		logs.NewReadHandler(store.reader).Routes(mux)
 	} else {
 		log.Println("GET /api/v1/logs is off: reading events back needs STORAGE=postgres")
 	}
@@ -83,37 +88,56 @@ func main() {
 
 	<-ctx.Done()
 	stop() // a second Ctrl+C now quits immediately
+
+	// Say "not ready" first, so a load balancer can stop sending traffic while
+	// the server still answers.
+	readiness.SetShuttingDown()
+	if cfg.ShutdownDelay > 0 {
+		log.Printf("not ready, shutting down in %s", cfg.ShutdownDelay)
+		time.Sleep(cfg.ShutdownDelay)
+	}
 	shutdown(srv, queue, workers, cancelWrites)
-	closeStorage() // only after the workers have finished saving
+	store.close() // only after the workers have finished saving
 }
 
-// openStorage builds the storage that cfg.Storage asks for, and a function
-// that releases it. The reader is nil for file storage, which is write-only.
-func openStorage(cfg config.Config) (pipeline.Sinks, logs.LogReader, func(), error) {
-	none := pipeline.Sinks{}
+// store is the storage the server uses. reader and ping are nil for file
+// storage, which is write-only and has no connection to check.
+type store struct {
+	sinks  pipeline.Sinks
+	reader logs.LogReader
+	ping   func(context.Context) error
+	close  func()
+}
 
+// openStorage builds the storage that cfg.Storage asks for.
+func openStorage(cfg config.Config) (store, error) {
 	// Always a file, so batches still have somewhere to go when the database is down.
 	failed, err := storage.NewFileWriter(filepath.Join(cfg.DataDir, "failed"))
 	if err != nil {
-		return none, nil, nil, err
+		return store{}, err
 	}
 
 	if cfg.Storage == "postgres" {
 		w, err := storage.NewPostgresWriter(context.Background(), cfg.DatabaseURL,
 			cfg.DBMaxConnections, storage.InsertStrategy(cfg.InsertStrategy))
 		if err != nil {
-			return none, nil, nil, err
+			return store{}, err
 		}
 		log.Printf("saving to postgres (%s inserts, up to %d connections)", cfg.InsertStrategy, cfg.DBMaxConnections)
-		return pipeline.Sinks{Writer: w, DeadLetters: w, Failed: failed}, w.Reader(), w.Close, nil
+		return store{
+			sinks:  pipeline.Sinks{Writer: w, DeadLetters: w, Failed: failed},
+			reader: w.Reader(),
+			ping:   w.Ping,
+			close:  w.Close,
+		}, nil
 	}
 
 	w, err := storage.NewFileWriter(cfg.DataDir)
 	if err != nil {
-		return none, nil, nil, err
+		return store{}, err
 	}
 	log.Printf("saving to JSONL files in %s", cfg.DataDir)
-	return pipeline.Sinks{Writer: w, Failed: failed}, nil, func() {}, nil
+	return store{sinks: pipeline.Sinks{Writer: w, Failed: failed}, close: func() {}}, nil
 }
 
 // shutdown stops the server without losing accepted events. The order matters:

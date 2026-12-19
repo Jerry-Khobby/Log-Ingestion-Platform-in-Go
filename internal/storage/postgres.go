@@ -68,6 +68,9 @@ func NewPostgresWriter(ctx context.Context, url string, maxConns int, strategy I
 // Close waits for borrowed connections to be returned, then closes them all.
 func (p *PostgresWriter) Close() { p.pool.Close() }
 
+// Ping checks that the database answers.
+func (p *PostgresWriter) Ping(ctx context.Context) error { return p.pool.Ping(ctx) }
+
 // WriteBatch saves the whole batch in one transaction: either every new event
 // is stored, or none is.
 func (p *PostgresWriter) WriteBatch(ctx context.Context, batch []logs.LogEvent) error {
