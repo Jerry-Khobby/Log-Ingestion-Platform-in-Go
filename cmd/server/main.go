@@ -16,6 +16,7 @@ import (
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/config"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/health"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/logs"
+	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/metrics"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/pipeline"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/storage"
 )
@@ -43,6 +44,10 @@ func main() {
 	store.sinks.History = failedBatches
 
 	queue := pipeline.NewQueue(cfg.QueueCapacity, cfg.EnqueueTimeout)
+	metrics.RegisterQueue(queue.Len, queue.Cap())
+	if store.pool != nil {
+		metrics.RegisterPool(store.pool)
+	}
 
 	// Cancelling writeCtx aborts database writes if shutdown runs out of time.
 	// Workers then send everything left to the failed-batch file.
@@ -67,6 +72,7 @@ func main() {
 		return float64(queue.Len()) / float64(queue.Cap())
 	})
 	mux.Handle("GET /ready", readiness)
+	mux.Handle("GET /metrics", metrics.Handler())
 	mux.Handle("GET /api/v1/failed-batches", failedBatches)
 	logs.NewHandler(queue).Routes(mux)
 	if store.reader != nil {
@@ -83,7 +89,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	srv := &http.Server{Addr: addr, Handler: mux}
+	srv := &http.Server{Addr: addr, Handler: metrics.InstrumentHTTP(mux)}
 	go func() {
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server: %v", err)
@@ -110,6 +116,7 @@ type store struct {
 	sinks  pipeline.Sinks
 	reader logs.LogReader
 	ping   func(context.Context) error
+	pool   func() (int32, time.Duration) // connection pool stats; nil for file storage
 	close  func()
 }
 
@@ -132,6 +139,7 @@ func openStorage(cfg config.Config) (store, error) {
 			sinks:  pipeline.Sinks{Writer: w, DeadLetters: w, Failed: failed},
 			reader: w.Reader(),
 			ping:   w.Ping,
+			pool:   w.PoolStats,
 			close:  w.Close,
 		}, nil
 	}
