@@ -47,6 +47,7 @@ log-ingestion/
 ├── internal/
 │   ├── config/            # reads settings from environment variables
 │   ├── health/            # readiness check
+│   ├── metrics/           # Prometheus metrics
 │   ├── logs/              # LogEvent type, validation, HTTP handlers
 │   ├── pipeline/          # buffered channel and batching workers
 │   └── storage/           # batch writers: JSON file and PostgreSQL
@@ -215,6 +216,22 @@ Lists recent batches that couldn't be saved to the database, newest first:
   "checks": { "database": "ok", "shutting_down": false, "queue_utilisation": 0.12 }
 }
 ```
+
+### Metrics
+
+`GET /metrics` serves Prometheus metrics, including:
+
+| Metric | What it shows |
+| --- | --- |
+| `logs_accepted_total`, `logs_rejected_total{reason}`, `logs_persisted_total` | Events in, refused and saved |
+| `queue_length`, `queue_capacity` | How full the queue is |
+| `batch_size`, `batch_flush_total{reason}`, `batch_flush_duration_seconds` | How batches fill up and how long they take to save |
+| `ingest_to_persist_seconds` | Time from accepting an event to saving it |
+| `storage_errors_total{class}`, `storage_retries_total` | Database problems and retries |
+| `failed_events_total`, `lost_events_total`, `dead_letter_rows_total` | Events kept in the failed-batch file, lost, or rejected by the database |
+| `http_requests_total`, `http_request_duration_seconds` | Requests by route and status code, and their latency |
+
+Useful queries: `rate(logs_persisted_total[1m])` for events saved per second, and `queue_length / queue_capacity` for how full the queue is.
 
 ## Configuration
 
