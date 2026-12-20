@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/metrics"
 )
 
 const maxBodyBytes = 1 << 20 // 1 MiB
@@ -38,6 +40,8 @@ func (h *Handler) Routes(mux *http.ServeMux) {
 }
 
 func (h *Handler) createLog(w http.ResponseWriter, r *http.Request) {
+	metrics.LogsReceived.WithLabelValues("single").Inc()
+
 	// 1. Refuse bodies bigger than 1 MiB.
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 
@@ -48,9 +52,11 @@ func (h *Handler) createLog(w http.ResponseWriter, r *http.Request) {
 	if err := dec.Decode(&e); err != nil {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
+			metrics.LogsRejected.WithLabelValues("too_large").Inc()
 			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body must be at most 1 MiB", nil)
 			return
 		}
+		metrics.LogsRejected.WithLabelValues("invalid_json").Inc()
 		writeError(w, http.StatusBadRequest, "invalid_json", "request body is not valid JSON: "+err.Error(), nil)
 		return
 	}
@@ -60,6 +66,7 @@ func (h *Handler) createLog(w http.ResponseWriter, r *http.Request) {
 	if err := e.Validate(); err != nil {
 		var verr *ValidationError
 		if errors.As(err, &verr) {
+			metrics.LogsRejected.WithLabelValues("validation_failed").Inc()
 			writeError(w, http.StatusUnprocessableEntity, "validation_failed", "request has invalid fields", verr.Problems)
 			return
 		}
@@ -80,12 +87,16 @@ func (h *Handler) createLog(w http.ResponseWriter, r *http.Request) {
 	if err := h.queue.Enqueue(r.Context(), e); err != nil {
 		w.Header().Set("Retry-After", "1") // seconds
 		if errors.Is(err, ErrShuttingDown) {
+			metrics.LogsRejected.WithLabelValues("shutting_down").Inc()
 			writeError(w, http.StatusServiceUnavailable, "shutting_down", "the server is shutting down, try again shortly", nil)
 			return
 		}
+		metrics.LogsRejected.WithLabelValues("queue_full").Inc()
 		writeError(w, http.StatusServiceUnavailable, "queue_full", "the server is busy, try again shortly", nil)
 		return
 	}
+
+	metrics.LogsAccepted.Inc()
 
 	// 6. Tell the client it was accepted.
 	writeJSON(w, http.StatusAccepted, acceptedResponse{
