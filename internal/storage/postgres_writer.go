@@ -68,6 +68,13 @@ func NewPostgresWriter(ctx context.Context, url string, maxConns int, strategy I
 // Close waits for borrowed connections to be returned, then closes them all.
 func (p *PostgresWriter) Close() { p.pool.Close() }
 
+// PoolStats returns the connections in use and the total time spent waiting
+// for one.
+func (p *PostgresWriter) PoolStats() (int32, time.Duration) {
+	s := p.pool.Stat()
+	return s.AcquiredConns(), s.AcquireDuration()
+}
+
 // Ping checks that the database answers.
 func (p *PostgresWriter) Ping(ctx context.Context) error { return p.pool.Ping(ctx) }
 
