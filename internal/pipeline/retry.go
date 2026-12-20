@@ -17,6 +17,16 @@ const (
 	permanentSchema                 // the table is wrong: retrying can't help
 )
 
+func (c errClass) String() string {
+	switch c {
+	case permanentData:
+		return "data"
+	case permanentSchema:
+		return "schema"
+	}
+	return "transient"
+}
+
 // classify tells a network blip from a bad event. Retrying a bad event wastes
 // time, and giving up on a blip loses a good batch.
 // The codes are Postgres SQLSTATEs: 22 is bad data, 23 a broken constraint,

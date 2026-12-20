@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/logs"
+	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/metrics"
 )
 
 // BatchWriter saves a batch of events somewhere durable: Postgres or a file.
@@ -111,6 +112,9 @@ func (w *Worker) Run(ctx context.Context, in <-chan logs.LogEvent) {
 func (w *Worker) persist(ctx context.Context, batch []logs.LogEvent, reason string) {
 	start := time.Now()
 	saved := w.Save(ctx, batch)
+	metrics.BatchFlushes.WithLabelValues(reason).Inc()
+	metrics.BatchSize.Observe(float64(len(batch)))
+	metrics.BatchFlushDuration.Observe(time.Since(start).Seconds())
 	log.Printf("worker %d: saved %d of %d events (%s flush) in %s",
 		w.id, saved, len(batch), reason, time.Since(start).Round(time.Microsecond))
 }
@@ -123,6 +127,11 @@ func (w *Worker) Save(ctx context.Context, events []logs.LogEvent) int {
 		return w.sinks.Writer.WriteBatch(ctx, events)
 	})
 	if err == nil {
+		now := time.Now()
+		metrics.LogsPersisted.Add(float64(len(events)))
+		for _, e := range events {
+			metrics.IngestToPersist.Observe(now.Sub(e.IngestedAt).Seconds())
+		}
 		return len(events)
 	}
 	if classify(err) != permanentData {
@@ -143,10 +152,14 @@ func (w *Worker) retry(ctx context.Context, write func(context.Context) error) e
 		attemptCtx, cancel := context.WithTimeout(ctx, w.cfg.WriteTimeout)
 		err := write(attemptCtx)
 		cancel()
+		if err != nil {
+			metrics.StorageErrors.WithLabelValues(classify(err).String()).Inc()
+		}
 		if err == nil || classify(err) != transient || attempt+1 >= w.cfg.MaxAttempts || ctx.Err() != nil {
 			return err
 		}
 
+		metrics.StorageRetries.Inc()
 		delay := backoff(attempt, w.cfg.RetryBaseDelay, w.cfg.RetryMaxDelay, rand.Int64N)
 		log.Printf("worker %d: attempt %d of %d failed, retrying in %s: %v",
 			w.id, attempt+1, w.cfg.MaxAttempts, delay.Round(time.Millisecond), err)
@@ -171,6 +184,7 @@ func (w *Worker) recordDeadLetter(ctx context.Context, e logs.LogEvent, cause er
 		w.recordFailed([]logs.LogEvent{e}, cause)
 		return
 	}
+	metrics.DeadLetterRows.Inc()
 	log.Printf("worker %d: event %s was rejected and recorded as a dead letter: %v", w.id, e.ID, cause)
 }
 
@@ -178,6 +192,11 @@ func (w *Worker) recordDeadLetter(ctx context.Context, e logs.LogEvent, cause er
 // after a shutdown timeout that is cancelled, and these events still need saving.
 func (w *Worker) recordFailed(events []logs.LogEvent, cause error) {
 	err := w.sinks.Failed.WriteBatch(context.Background(), events)
+	metrics.FailedBatches.Inc()
+	metrics.FailedEvents.Add(float64(len(events)))
+	if err != nil {
+		metrics.LostEvents.Add(float64(len(events)))
+	}
 	if w.sinks.History != nil {
 		w.sinks.History.add(FailedBatch{
 			FailedAt:   time.Now().UTC(),
