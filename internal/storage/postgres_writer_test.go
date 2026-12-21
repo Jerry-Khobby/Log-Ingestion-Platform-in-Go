@@ -40,8 +40,10 @@ func newTestWriter(t *testing.T, strategy InsertStrategy) (*PostgresWriter, *pgx
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		admin.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
-		admin.Close(context.Background())
+		if _, err := admin.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+			t.Logf("dropping test schema %s: %v", schema, err)
+		}
+		_ = admin.Close(context.Background())
 	})
 
 	// Point every connection at the test schema, then build the tables there
@@ -56,7 +58,7 @@ func newTestWriter(t *testing.T, strategy InsertStrategy) (*PostgresWriter, *pgx
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { conn.Close(context.Background()) })
+	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 
 	files, err := filepath.Glob("../../migrations/*.up.sql")
 	if err != nil || len(files) == 0 {

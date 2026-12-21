@@ -66,7 +66,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintln(w, "ok")
+		_, _ = fmt.Fprintln(w, "ok") // a client that hung up needs no answer
 	})
 	readiness := health.NewReadiness(store.ping, func() float64 {
 		return float64(queue.Len()) / float64(queue.Cap())

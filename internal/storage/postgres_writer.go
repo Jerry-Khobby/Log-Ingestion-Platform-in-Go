@@ -95,7 +95,9 @@ func (p *PostgresWriter) writeCopy(ctx context.Context, batch []logs.LogEvent) e
 	if err != nil {
 		return fmt.Errorf("beginning transaction: %w", err)
 	}
-	defer tx.Rollback(ctx) // does nothing once committed
+	// Undoes everything on an early return. After Commit it does nothing and
+	// returns an error, which is safe to ignore.
+	defer func() { _ = tx.Rollback(ctx) }()
 
 	// COPY is the fastest way in, but it fails the whole batch on a single
 	// duplicate ID. Copying into a staging table first lets the final INSERT

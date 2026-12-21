@@ -81,7 +81,7 @@ func main() {
 			log.Printf("send failed: %v", err)
 			continue
 		}
-		resp.Body.Close()
+		_ = resp.Body.Close() // nothing to do if closing fails; the status is all we need
 
 		log.Printf("sent %-7s %-17s %-27s -> %d", e.Severity, e.ServiceName, e.Message, resp.StatusCode)
 	}

@@ -143,7 +143,7 @@ func (r *replayer) file(ctx context.Context, path string) (result, error) {
 	if err != nil {
 		return res, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }() // only read, so a failed close loses nothing
 
 	var batch []logs.LogEvent
 	flush := func() error {

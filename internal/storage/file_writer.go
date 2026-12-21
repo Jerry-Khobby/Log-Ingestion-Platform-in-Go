@@ -55,11 +55,11 @@ func (f *FileWriter) WriteBatch(ctx context.Context, batch []logs.LogEvent) erro
 		return fmt.Errorf("opening %s: %w", path, err)
 	}
 	if _, err := file.Write(buf.Bytes()); err != nil {
-		file.Close()
+		_ = file.Close() // the write error is the one to report
 		return fmt.Errorf("writing %s: %w", path, err)
 	}
 	if err := file.Sync(); err != nil {
-		file.Close()
+		_ = file.Close() // the sync error is the one to report
 		return fmt.Errorf("syncing %s: %w", path, err)
 	}
 	return file.Close()
