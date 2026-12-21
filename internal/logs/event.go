@@ -1,4 +1,4 @@
-package logs 
+package logs
 
 import "time"
 
@@ -14,7 +14,6 @@ const (
 	SeverityFatal   Severity = "FATAL"
 )
 
-
 // IsValid reports whether s is one of the five allowed levels.
 func (s Severity) IsValid() bool {
 	switch s {
@@ -23,7 +22,6 @@ func (s Severity) IsValid() bool {
 	}
 	return false
 }
-
 
 // LogEvent is one structured log message sent by an application.
 type LogEvent struct {

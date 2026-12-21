@@ -32,7 +32,6 @@ func TestDecodeLogEvent(t *testing.T) {
 	t.Logf("decoded: %+v", e)
 }
 
-
 func TestSeverityIsValid(t *testing.T) {
 	tests := []struct {
 		input Severity
