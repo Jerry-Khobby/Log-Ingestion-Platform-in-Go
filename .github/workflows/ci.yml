@@ -66,7 +66,7 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - uses: golangci/golangci-lint-action@v10
+      - uses: golangci/golangci-lint-action@v10.0.0 # v10 has no major-version tag yet
         with:
           version: v2.16.0
 
