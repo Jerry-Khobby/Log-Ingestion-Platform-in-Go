@@ -4,16 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
+	"mime"
 	"net/http"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/metrics"
+	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/middleware"
 )
-
-const maxBodyBytes = 1 << 20 // 1 MiB
 
 // ErrShuttingDown is returned by an Enqueuer that has stopped accepting events.
 var ErrShuttingDown = errors.New("shutting down")
@@ -26,12 +27,13 @@ type Enqueuer interface {
 
 // Handler serves the log endpoints.
 type Handler struct {
-	queue Enqueuer
+	queue  Enqueuer
+	limits Limits
 }
 
 // NewHandler builds a Handler that sends accepted events to q.
-func NewHandler(q Enqueuer) *Handler {
-	return &Handler{queue: q}
+func NewHandler(q Enqueuer, limits Limits) *Handler {
+	return &Handler{queue: q, limits: limits}
 }
 
 // Routes registers the handler's endpoints on mux.
@@ -42,8 +44,13 @@ func (h *Handler) Routes(mux *http.ServeMux) {
 func (h *Handler) createLog(w http.ResponseWriter, r *http.Request) {
 	metrics.LogsReceived.WithLabelValues("single").Inc()
 
-	// 1. Refuse bodies bigger than 1 MiB.
-	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	// 1. Only JSON is accepted, and only up to the size limit.
+	if !isJSON(r.Header.Get("Content-Type")) {
+		metrics.LogsRejected.WithLabelValues("unsupported_media_type").Inc()
+		writeError(w, r, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json", nil)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, h.limits.MaxBodyBytes)
 
 	// 2. Decode the JSON body into a LogEvent.
 	var e LogEvent
@@ -53,31 +60,31 @@ func (h *Handler) createLog(w http.ResponseWriter, r *http.Request) {
 		var tooBig *http.MaxBytesError
 		if errors.As(err, &tooBig) {
 			metrics.LogsRejected.WithLabelValues("too_large").Inc()
-			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body must be at most 1 MiB", nil)
+			writeError(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", fmt.Sprintf("request body must be at most %d bytes", h.limits.MaxBodyBytes), nil)
 			return
 		}
 		metrics.LogsRejected.WithLabelValues("invalid_json").Inc()
-		writeError(w, http.StatusBadRequest, "invalid_json", "request body is not valid JSON: "+err.Error(), nil)
+		writeError(w, r, http.StatusBadRequest, "invalid_json", "request body is not valid JSON: "+err.Error(), nil)
 		return
 	}
 
 	// 3. Tidy up, then check the rules.
 	e.Normalize()
-	if err := e.Validate(); err != nil {
+	if err := e.Validate(h.limits); err != nil {
 		var verr *ValidationError
 		if errors.As(err, &verr) {
 			metrics.LogsRejected.WithLabelValues("validation_failed").Inc()
-			writeError(w, http.StatusUnprocessableEntity, "validation_failed", "request has invalid fields", verr.Problems)
+			writeError(w, r, http.StatusUnprocessableEntity, "validation_failed", "request has invalid fields", verr.Problems)
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal_error", "something went wrong", nil)
+		writeError(w, r, http.StatusInternalServerError, "internal_error", "something went wrong", nil)
 		return
 	}
 
 	// 4. Fill in the fields the server owns.
 	id, err := uuid.NewV7()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", "could not generate an ID", nil)
+		writeError(w, r, http.StatusInternalServerError, "internal_error", "could not generate an ID", nil)
 		return
 	}
 	e.ID = id.String()
@@ -88,11 +95,11 @@ func (h *Handler) createLog(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "1") // seconds
 		if errors.Is(err, ErrShuttingDown) {
 			metrics.LogsRejected.WithLabelValues("shutting_down").Inc()
-			writeError(w, http.StatusServiceUnavailable, "shutting_down", "the server is shutting down, try again shortly", nil)
+			writeError(w, r, http.StatusServiceUnavailable, "shutting_down", "the server is shutting down, try again shortly", nil)
 			return
 		}
 		metrics.LogsRejected.WithLabelValues("queue_full").Inc()
-		writeError(w, http.StatusServiceUnavailable, "queue_full", "the server is busy, try again shortly", nil)
+		writeError(w, r, http.StatusServiceUnavailable, "queue_full", "the server is busy, try again shortly", nil)
 		return
 	}
 
@@ -119,9 +126,10 @@ type errorResponse struct {
 }
 
 type errorDetail struct {
-	Code    string       `json:"code"`
-	Message string       `json:"message"`
-	Details []FieldError `json:"details,omitempty"`
+	Code      string       `json:"code"`
+	Message   string       `json:"message"`
+	RequestID string       `json:"request_id,omitempty"`
+	Details   []FieldError `json:"details,omitempty"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -132,8 +140,19 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	}
 }
 
-func writeError(w http.ResponseWriter, status int, code, message string, details []FieldError) {
-	writeJSON(w, status, errorResponse{
-		Error: errorDetail{Code: code, Message: message, Details: details},
-	})
+// writeError sends the error envelope, with the request's ID so a client can
+// quote it when reporting a problem.
+func writeError(w http.ResponseWriter, r *http.Request, status int, code, message string, details []FieldError) {
+	writeJSON(w, status, errorResponse{Error: errorDetail{
+		Code:      code,
+		Message:   message,
+		RequestID: middleware.RequestIDFrom(r.Context()),
+		Details:   details,
+	}})
+}
+
+// isJSON accepts application/json with or without parameters such as charset.
+func isJSON(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	return err == nil && mediaType == "application/json"
 }

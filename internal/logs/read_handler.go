@@ -79,12 +79,12 @@ type pagination struct {
 func (h *ReadHandler) listLogs(w http.ResponseWriter, r *http.Request) {
 	params, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_query", "query string is malformed", nil)
+		writeError(w, r, http.StatusBadRequest, "invalid_query", "query string is malformed", nil)
 		return
 	}
 	filter, problems := parseFilter(params)
 	if len(problems) > 0 {
-		writeError(w, http.StatusBadRequest, "invalid_query", "request has invalid query parameters", problems)
+		writeError(w, r, http.StatusBadRequest, "invalid_query", "request has invalid query parameters", problems)
 		return
 	}
 
@@ -94,7 +94,7 @@ func (h *ReadHandler) listLogs(w http.ResponseWriter, r *http.Request) {
 	events, total, err := h.reader.ListLogs(ctx, filter)
 	if err != nil {
 		log.Printf("listing logs: %v", err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "could not read log events", nil)
+		writeError(w, r, http.StatusInternalServerError, "internal_error", "could not read log events", nil)
 		return
 	}
 	if events == nil {
@@ -109,7 +109,7 @@ func (h *ReadHandler) listLogs(w http.ResponseWriter, r *http.Request) {
 func (h *ReadHandler) getLog(w http.ResponseWriter, r *http.Request) {
 	id, err := uuid.Parse(r.PathValue("id"))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_id", "id must be a UUID", nil)
+		writeError(w, r, http.StatusBadRequest, "invalid_id", "id must be a UUID", nil)
 		return
 	}
 
@@ -118,12 +118,12 @@ func (h *ReadHandler) getLog(w http.ResponseWriter, r *http.Request) {
 
 	e, err := h.reader.GetLog(ctx, id.String())
 	if errors.Is(err, ErrNotFound) {
-		writeError(w, http.StatusNotFound, "not_found", "no log event has this id", nil)
+		writeError(w, r, http.StatusNotFound, "not_found", "no log event has this id", nil)
 		return
 	}
 	if err != nil {
 		log.Printf("reading log %s: %v", id, err)
-		writeError(w, http.StatusInternalServerError, "internal_error", "could not read the log event", nil)
+		writeError(w, r, http.StatusInternalServerError, "internal_error", "could not read the log event", nil)
 		return
 	}
 	writeJSON(w, http.StatusOK, e)

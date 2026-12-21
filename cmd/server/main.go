@@ -17,6 +17,7 @@ import (
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/health"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/logs"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/metrics"
+	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/middleware"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/pipeline"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/storage"
 )
@@ -74,7 +75,11 @@ func main() {
 	mux.Handle("GET /ready", readiness)
 	mux.Handle("GET /metrics", metrics.Handler())
 	mux.Handle("GET /api/v1/failed-batches", failedBatches)
-	logs.NewHandler(queue).Routes(mux)
+	logs.NewHandler(queue, logs.Limits{
+		MaxBodyBytes:     int64(cfg.MaxBodyBytes),
+		MaxMessageBytes:  cfg.MaxMessageBytes,
+		MaxMetadataBytes: cfg.MaxMetadataBytes,
+	}).Routes(mux)
 	if store.reader != nil {
 		logs.NewReadHandler(store.reader).Routes(mux)
 	} else {
@@ -89,7 +94,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	srv := &http.Server{Addr: addr, Handler: metrics.InstrumentHTTP(mux)}
+	// Outermost first: the ID exists before anything logs, and panics are
+	// caught inside, so the access log and metrics still see the 500.
+	handler := middleware.RequestID(middleware.AccessLog(metrics.InstrumentHTTP(middleware.Recover(mux))))
+	srv := &http.Server{Addr: addr, Handler: handler}
 	go func() {
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server: %v", err)

@@ -2,6 +2,7 @@ package logs
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -38,6 +39,12 @@ func TestValidate(t *testing.T) {
 		{"NUL deep in metadata", func(e *LogEvent) {
 			e.Metadata = map[string]any{"list": []any{1.0, map[string]any{"k": "\x00"}}}
 		}, "metadata"},
+		{"message at the limit", func(e *LogEvent) { e.Message = strings.Repeat("x", 8<<10) }, ""},
+		{"message too long", func(e *LogEvent) { e.Message = strings.Repeat("x", 8<<10+1) }, "message"},
+		{"message too long in bytes", func(e *LogEvent) { e.Message = strings.Repeat("é", 4<<10+1) }, "message"},
+		{"metadata too big", func(e *LogEvent) {
+			e.Metadata = map[string]any{"k": strings.Repeat("x", 16<<10)}
+		}, "metadata"},
 		{"ordinary nested metadata", func(e *LogEvent) {
 			e.Metadata = map[string]any{"list": []any{"x", nil, true, map[string]any{"k": 1.0}}}
 		}, ""},
@@ -48,7 +55,7 @@ func TestValidate(t *testing.T) {
 			e := validEvent()
 			tt.modify(&e)
 
-			err := e.Validate()
+			err := e.Validate(DefaultLimits())
 
 			if tt.wantField == "" {
 				if err != nil {

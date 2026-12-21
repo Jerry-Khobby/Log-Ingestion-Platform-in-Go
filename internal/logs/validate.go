@@ -1,6 +1,10 @@
 package logs
 
-import "strings"
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
 
 // FieldError describes one problem with one field.
 type FieldError struct {
@@ -57,9 +61,21 @@ func hasNUL(v any) bool {
 	return false
 }
 
+// Limits caps the size of what clients send.
+type Limits struct {
+	MaxBodyBytes     int64 // the whole request body
+	MaxMessageBytes  int
+	MaxMetadataBytes int // metadata as JSON
+}
+
+// DefaultLimits are the limits used when no settings override them.
+func DefaultLimits() Limits {
+	return Limits{MaxBodyBytes: 1 << 20, MaxMessageBytes: 8 << 10, MaxMetadataBytes: 16 << 10}
+}
+
 // Validate checks every field. It returns nil if the event is valid,
 // or a *ValidationError listing every problem found.
-func (e *LogEvent) Validate() error {
+func (e *LogEvent) Validate(limits Limits) error {
 	var problems []FieldError
 
 	add := func(field, issue string) {
@@ -82,12 +98,18 @@ func (e *LogEvent) Validate() error {
 
 	if e.Message == "" {
 		add("message", "is required")
+	} else if len(e.Message) > limits.MaxMessageBytes {
+		add("message", fmt.Sprintf("must be at most %d bytes", limits.MaxMessageBytes))
 	} else if hasNUL(e.Message) {
 		add("message", nulIssue)
 	}
 
 	if hasNUL(e.Metadata) {
 		add("metadata", nulIssue)
+	} else if e.Metadata != nil {
+		if b, err := json.Marshal(e.Metadata); err != nil || len(b) > limits.MaxMetadataBytes {
+			add("metadata", fmt.Sprintf("must be at most %d bytes as JSON", limits.MaxMetadataBytes))
+		}
 	}
 
 	if e.EventTimestamp.IsZero() {

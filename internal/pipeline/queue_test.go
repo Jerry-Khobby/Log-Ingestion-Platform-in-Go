@@ -17,7 +17,7 @@ func TestQueueFullReturns503(t *testing.T) {
 	// One slot and no workers, so the second event has nowhere to go.
 	q := NewQueue(1, 10*time.Millisecond)
 	mux := http.NewServeMux()
-	logs.NewHandler(q).Routes(mux)
+	logs.NewHandler(q, logs.DefaultLimits()).Routes(mux)
 
 	send := func() *httptest.ResponseRecorder {
 		body := `{
@@ -27,7 +27,9 @@ func TestQueueFullReturns503(t *testing.T) {
 			"event_timestamp": "2026-12-10T10:30:00Z"
 		}`
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/logs", strings.NewReader(body)))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/logs", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		mux.ServeHTTP(rec, req)
 		return rec
 	}
 
@@ -51,11 +53,13 @@ func TestClosedQueueReturnsShuttingDown(t *testing.T) {
 	q := NewQueue(1, 10*time.Millisecond)
 	q.Close()
 	mux := http.NewServeMux()
-	logs.NewHandler(q).Routes(mux)
+	logs.NewHandler(q, logs.DefaultLimits()).Routes(mux)
 
 	body := `{"service_name":"a","severity":"INFO","message":"m","event_timestamp":"2026-12-10T10:30:00Z"}`
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/logs", strings.NewReader(body)))
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/logs", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	mux.ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"code":"shutting_down"`) {
 		t.Errorf("got %d %s, want 503 shutting_down", rec.Code, rec.Body)
