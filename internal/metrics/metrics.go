@@ -9,12 +9,13 @@ package metrics
 import (
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/middleware"
 )
 
 // Registry holds every metric below. It is the service's own, not the client
@@ -67,7 +68,7 @@ func init() {
 	// Show the reasons and classes at 0 before the first one happens, so
 	// queries and dashboards see them from the start.
 	LogsReceived.WithLabelValues("single")
-	for _, r := range []string{"invalid_json", "too_large", "validation_failed", "queue_full", "shutting_down"} {
+	for _, r := range []string{"unsupported_media_type", "invalid_json", "too_large", "validation_failed", "queue_full", "shutting_down"} {
 		LogsRejected.WithLabelValues(r)
 	}
 	for _, r := range []string{"size", "timer", "shutdown"} {
@@ -113,13 +114,7 @@ func InstrumentHTTP(next http.Handler) http.Handler {
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
 
-		// The mux sets r.Pattern to the matched pattern, like "GET /api/v1/logs".
-		route := "unmatched"
-		if _, path, ok := strings.Cut(r.Pattern, " "); ok {
-			route = path
-		} else if r.Pattern != "" {
-			route = r.Pattern
-		}
+		route := middleware.Route(r)
 		HTTPRequests.WithLabelValues(route, r.Method, strconv.Itoa(rec.status)).Inc()
 		HTTPDuration.WithLabelValues(route).Observe(time.Since(start).Seconds())
 	})
