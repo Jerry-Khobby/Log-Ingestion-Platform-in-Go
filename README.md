@@ -48,6 +48,7 @@ log-ingestion/
 │   ├── config/            # reads settings from environment variables
 │   ├── health/            # readiness check
 │   ├── metrics/           # Prometheus metrics
+│   ├── middleware/        # request IDs, access logs, panic recovery
 │   ├── logs/              # LogEvent type, validation, HTTP handlers
 │   ├── pipeline/          # buffered channel and batching workers
 │   └── storage/           # batch writers: JSON file and PostgreSQL
@@ -134,6 +135,8 @@ Response (`202 Accepted`):
 
 Required fields: `service_name`, `severity`, `message`, `event_timestamp`. `metadata` is optional.
 
+The request must have `Content-Type: application/json` (otherwise `415`) and a body of at most 1 MiB (otherwise `413`). `message` can be up to 8 KiB and `metadata` up to 16 KiB as JSON.
+
 Severity must be one of `DEBUG`, `INFO`, `WARNING`, `ERROR`, `FATAL`.
 
 Text fields, including keys and values inside `metadata`, must not contain the NUL character (`\u0000`), because PostgreSQL can't store it.
@@ -205,6 +208,23 @@ Lists recent batches that couldn't be saved to the database, newest first:
 
 `in_file` is `true` when the events are in `DATA_DIR/failed` and can be [replayed](#when-a-batch-cant-be-saved); `false` means they were lost. `total` counts every failed batch since the server started. The list is kept in memory, so it is empty after a restart and doesn't change after a replay. The full error is in the server log.
 
+### Errors and request IDs
+
+Every error has the same shape:
+
+```json
+{
+  "error": {
+    "code": "validation_failed",
+    "message": "request has invalid fields",
+    "request_id": "0193b0f2-7c1e-4a55-9d1a-2f6f1c3e8b10",
+    "details": [{ "field": "severity", "issue": "must be one of DEBUG, INFO, WARNING, ERROR, FATAL" }]
+  }
+}
+```
+
+Every response has an `X-Request-ID` header, and the server logs one line per request with the same ID. Send your own `X-Request-ID` (up to 128 visible characters) to trace a request from your side.
+
 ### Health checks
 
 - `GET /health` returns `200` whenever the process is running.
@@ -255,6 +275,9 @@ Settings come from environment variables:
 | `RETRY_MAX_DELAY` | `5s` | Upper limit for that wait |
 | `DB_WRITE_TIMEOUT` | `10s` | Time limit for one write attempt |
 | `FAILED_BATCH_CAPACITY` | `100` | How many recent failed batches `GET /api/v1/failed-batches` can list |
+| `MAX_BODY_BYTES` | `1048576` | Largest request body, in bytes |
+| `MAX_MESSAGE_BYTES` | `8192` | Longest `message`, in bytes |
+| `MAX_METADATA_BYTES` | `16384` | Largest `metadata`, in bytes of JSON |
 | `SHUTDOWN_DELAY` | `0s` | How long to keep answering with `/ready` at `503` before shutting down. If you set it, raise `stop_grace_period` in `docker-compose.yml` by the same amount |
 
 When running with `go run`, the database is at `localhost`:
