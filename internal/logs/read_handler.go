@@ -3,7 +3,7 @@ package logs
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -13,6 +13,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+
+	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/middleware"
 )
 
 const (
@@ -93,7 +95,7 @@ func (h *ReadHandler) listLogs(w http.ResponseWriter, r *http.Request) {
 
 	events, total, err := h.reader.ListLogs(ctx, filter)
 	if err != nil {
-		log.Printf("listing logs: %v", err)
+		slog.Error("listing logs failed", "request_id", middleware.RequestIDFrom(r.Context()), "error", err)
 		writeError(w, r, http.StatusInternalServerError, "internal_error", "could not read log events", nil)
 		return
 	}
@@ -122,7 +124,7 @@ func (h *ReadHandler) getLog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		log.Printf("reading log %s: %v", id, err)
+		slog.Error("reading log failed", "request_id", middleware.RequestIDFrom(r.Context()), "event_id", id, "error", err)
 		writeError(w, r, http.StatusInternalServerError, "internal_error", "could not read the log event", nil)
 		return
 	}

@@ -71,7 +71,7 @@ func TestRecoverReturns500(t *testing.T) {
 	if rec.Code != 500 || strings.TrimSpace(rec.Body.String()) != want {
 		t.Errorf("got %d %s, want 500 %s", rec.Code, rec.Body, want)
 	}
-	if !strings.Contains(logs, "panic in GET /boom") || !strings.Contains(logs, "goroutine") || !strings.Contains(logs, "status=500") {
+	if !strings.Contains(logs, `msg="handler panicked"`) || !strings.Contains(logs, "panic=bug") || !strings.Contains(logs, "goroutine") || !strings.Contains(logs, "status=500") {
 		t.Errorf("logs should have the panic, its stack and a 500 access line:\n%s", logs)
 	}
 }

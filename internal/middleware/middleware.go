@@ -4,7 +4,7 @@ package middleware
 
 import (
 	"context"
-	"log"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"runtime/debug"
@@ -66,7 +66,12 @@ func Recover(next http.Handler) http.Handler {
 				panic(p)
 			}
 			id := RequestIDFrom(r.Context())
-			log.Printf("panic in %s %s (request %s): %v\n%s", r.Method, r.URL.Path, id, p, debug.Stack())
+			slog.Error("handler panicked",
+				"request_id", id,
+				"method", r.Method,
+				"path", r.URL.Path,
+				"panic", fmt.Sprint(p),
+				"stack", string(debug.Stack()))
 			if rec.status != 0 {
 				return // the response has started, so it can't be replaced
 			}

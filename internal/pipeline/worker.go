@@ -3,11 +3,12 @@ package pipeline
 import (
 	"context"
 	"errors"
-	"log"
+	"log/slog"
 	"math/rand/v2"
 	"sync"
 	"time"
 
+	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/logging"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/logs"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/metrics"
 )
@@ -115,8 +116,12 @@ func (w *Worker) persist(ctx context.Context, batch []logs.LogEvent, reason stri
 	metrics.BatchFlushes.WithLabelValues(reason).Inc()
 	metrics.BatchSize.Observe(float64(len(batch)))
 	metrics.BatchFlushDuration.Observe(time.Since(start).Seconds())
-	log.Printf("worker %d: saved %d of %d events (%s flush) in %s",
-		w.id, saved, len(batch), reason, time.Since(start).Round(time.Microsecond))
+	slog.Debug("batch saved",
+		"worker", w.id,
+		"saved", saved,
+		"events", len(batch),
+		"reason", reason,
+		logging.Ms("duration_ms", time.Since(start)))
 }
 
 // Save stores events and returns how many reached the database. If the database
@@ -161,8 +166,12 @@ func (w *Worker) retry(ctx context.Context, write func(context.Context) error) e
 
 		metrics.StorageRetries.Inc()
 		delay := backoff(attempt, w.cfg.RetryBaseDelay, w.cfg.RetryMaxDelay, rand.Int64N)
-		log.Printf("worker %d: attempt %d of %d failed, retrying in %s: %v",
-			w.id, attempt+1, w.cfg.MaxAttempts, delay.Round(time.Millisecond), err)
+		slog.Warn("storage write failed, retrying",
+			"worker", w.id,
+			"attempt", attempt+1,
+			"max_attempts", w.cfg.MaxAttempts,
+			logging.Ms("retry_in_ms", delay),
+			"error", err)
 		select {
 		case <-time.After(delay):
 		case <-ctx.Done(): // shutting down: don't wait out the delay
@@ -180,12 +189,12 @@ func (w *Worker) recordDeadLetter(ctx context.Context, e logs.LogEvent, cause er
 		})
 	}
 	if err != nil {
-		log.Printf("worker %d: could not record dead letter %s: %v", w.id, e.ID, err)
+		slog.Error("could not record dead letter", "worker", w.id, "event_id", e.ID, "error", err)
 		w.recordFailed([]logs.LogEvent{e}, cause)
 		return
 	}
 	metrics.DeadLetterRows.Inc()
-	log.Printf("worker %d: event %s was rejected and recorded as a dead letter: %v", w.id, e.ID, cause)
+	slog.Warn("event rejected by the database, recorded as a dead letter", "worker", w.id, "event_id", e.ID, "error", cause)
 }
 
 // recordFailed is the last resort. It ignores the worker's context on purpose:
@@ -206,8 +215,8 @@ func (w *Worker) recordFailed(events []logs.LogEvent, cause error) {
 		})
 	}
 	if err != nil {
-		log.Printf("worker %d: LOST %d events: %v (first error: %v)", w.id, len(events), err, cause)
+		slog.Error("events lost: could not write the failed-batch file", "worker", w.id, "events", len(events), "error", err, "cause", cause)
 		return
 	}
-	log.Printf("worker %d: gave up on %d events, keeping them as failed: %v", w.id, len(events), cause)
+	slog.Error("batch failed, events kept in the failed-batch file", "worker", w.id, "events", len(events), "error", cause)
 }

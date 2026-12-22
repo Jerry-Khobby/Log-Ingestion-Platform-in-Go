@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -15,6 +15,7 @@ import (
 
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/config"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/health"
+	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/logging"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/logs"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/metrics"
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/middleware"
@@ -33,12 +34,20 @@ const (
 func main() {
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("config: %v", err)
+		fatal("invalid configuration", err)
 	}
+
+	// Every log line goes through this logger, including ones written with the
+	// standard log package, such as those from libraries.
+	logger, err := logging.New(os.Stdout, cfg.LogFormat, cfg.LogLevel)
+	if err != nil {
+		fatal("invalid configuration", err)
+	}
+	slog.SetDefault(logger)
 
 	store, err := openStorage(cfg)
 	if err != nil {
-		log.Fatalf("storage: %v", err)
+		fatal("could not open storage", err)
 	}
 
 	failedBatches := pipeline.NewFailedBatches(cfg.FailedBatchCapacity)
@@ -84,12 +93,17 @@ func main() {
 	if store.reader != nil {
 		logs.NewReadHandler(store.reader).Routes(mux)
 	} else {
-		log.Println("GET /api/v1/logs is off: reading events back needs STORAGE=postgres")
+		slog.Info("GET /api/v1/logs is off: reading events back needs STORAGE=postgres")
 	}
 
 	addr := ":" + cfg.Port
-	log.Printf("listening on %s with %d workers, queue capacity %d, batches of %d or every %s",
-		addr, cfg.WorkerCount, cfg.QueueCapacity, cfg.BatchSize, cfg.FlushInterval)
+	slog.Info("listening",
+		"addr", addr,
+		"workers", cfg.WorkerCount,
+		"queue_capacity", cfg.QueueCapacity,
+		"batch_size", cfg.BatchSize,
+		"flush_interval", cfg.FlushInterval.String(),
+		"log_level", cfg.LogLevel)
 
 	// ctx is cancelled by Ctrl+C or by SIGTERM, which `docker stop` sends.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -98,10 +112,10 @@ func main() {
 	// Outermost first: the ID exists before anything logs, and panics are
 	// caught inside, so the access log and metrics still see the 500.
 	handler := middleware.RequestID(middleware.AccessLog(metrics.InstrumentHTTP(middleware.Recover(mux))))
-	srv := &http.Server{Addr: addr, Handler: handler}
+	srv := &http.Server{Addr: addr, Handler: handler, ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelWarn)}
 	go func() {
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("http server: %v", err)
+			fatal("http server stopped", err)
 		}
 	}()
 
@@ -112,7 +126,7 @@ func main() {
 	// the server still answers.
 	readiness.SetShuttingDown()
 	if cfg.ShutdownDelay > 0 {
-		log.Printf("not ready, shutting down in %s", cfg.ShutdownDelay)
+		slog.Info("not ready, waiting before shutting down", "delay", cfg.ShutdownDelay.String())
 		time.Sleep(cfg.ShutdownDelay)
 	}
 	shutdown(srv, queue, workers, cancelWrites)
@@ -143,7 +157,7 @@ func openStorage(cfg config.Config) (store, error) {
 		if err != nil {
 			return store{}, err
 		}
-		log.Printf("saving to postgres (%s inserts, up to %d connections)", cfg.InsertStrategy, cfg.DBMaxConnections)
+		slog.Info("saving to postgres", "insert_strategy", cfg.InsertStrategy, "max_connections", cfg.DBMaxConnections)
 		return store{
 			sinks:  pipeline.Sinks{Writer: w, DeadLetters: w, Failed: failed},
 			reader: w.Reader(),
@@ -157,7 +171,7 @@ func openStorage(cfg config.Config) (store, error) {
 	if err != nil {
 		return store{}, err
 	}
-	log.Printf("saving to JSONL files in %s", cfg.DataDir)
+	slog.Info("saving to JSONL files", "dir", cfg.DataDir)
 	return store{sinks: pipeline.Sinks{Writer: w, Failed: failed}, close: func() {}}, nil
 }
 
@@ -165,12 +179,12 @@ func openStorage(cfg config.Config) (store, error) {
 // finish open requests, close the queue, then let the workers empty it and
 // save their last batches.
 func shutdown(srv *http.Server, queue *pipeline.Queue, workers *sync.WaitGroup, cancelWrites context.CancelFunc) {
-	log.Printf("shutting down, %d events waiting", queue.Len())
+	slog.Info("shutting down", "waiting_events", queue.Len())
 
 	ctx, cancel := context.WithTimeout(context.Background(), httpShutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
-		log.Printf("http shutdown: %v", err)
+		slog.Error("http shutdown failed", "error", err)
 	}
 
 	queue.Close()
@@ -183,25 +197,33 @@ func shutdown(srv *http.Server, queue *pipeline.Queue, workers *sync.WaitGroup, 
 
 	select {
 	case <-done:
-		log.Println("shutdown complete, queue is empty")
+		slog.Info("shutdown complete, queue is empty")
 	case <-time.After(drainTimeout):
-		log.Printf("shutdown is taking too long, sending %d waiting events to the failed-batch file", queue.Len())
+		slog.Warn("shutdown is taking too long, sending waiting events to the failed-batch file", "waiting_events", queue.Len())
 		cancelWrites()
 		select {
 		case <-done:
-			log.Println("shutdown complete, queue is empty")
+			slog.Info("shutdown complete, queue is empty")
 		case <-time.After(abortTimeout):
-			log.Printf("shutdown timed out, %d waiting events lost", queue.Len())
+			slog.Error("shutdown timed out, waiting events lost", "lost_events", queue.Len())
 		}
 	}
 }
 
-// reportQueue prints how full the queue is every 2 seconds.
+// reportQueue logs how full the queue is every 2 seconds, at debug level.
+// The queue_depth metric shows the same without the noise.
 func reportQueue(q *pipeline.Queue) {
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 
 	for range ticker.C {
-		log.Printf("queue: %d / %d waiting", q.Len(), q.Cap())
+		slog.Debug("queue", "waiting", q.Len(), "capacity", q.Cap())
 	}
+}
+
+// fatal logs an error that stops the server, then exits. Before the
+// configured logger exists, slog's default writes it as plain text.
+func fatal(msg string, err error) {
+	slog.Error(msg, "error", err)
+	os.Exit(1)
 }

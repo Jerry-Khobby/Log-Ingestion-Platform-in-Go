@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -69,7 +69,7 @@ func (f *FailedBatches) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 		Data  []FailedBatch `json:"data"`
 		Total int           `json:"total"`
 	}{recent, total}); err != nil {
-		log.Printf("writing failed batches: %v", err)
+		slog.Warn("writing failed batches response failed", "error", err)
 	}
 }
 

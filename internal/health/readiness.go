@@ -5,7 +5,7 @@ package health
 import (
 	"context"
 	"encoding/json"
-	"log"
+	"log/slog"
 	"math"
 	"net/http"
 	"sync"
@@ -73,7 +73,7 @@ func (r *Readiness) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(body); err != nil {
-		log.Printf("writing readiness: %v", err)
+		slog.Warn("writing readiness response failed", "error", err)
 	}
 }
 
@@ -91,7 +91,7 @@ func (r *Readiness) checkDatabase() error {
 	defer cancel()
 	err := r.ping(ctx)
 	if err != nil && r.pingErr == nil {
-		log.Printf("readiness: database is unreachable: %v", err)
+		slog.Warn("database is unreachable", "error", err)
 	}
 	r.pingErr = err
 	r.pingedAt = time.Now()
