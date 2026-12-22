@@ -68,6 +68,7 @@ func init() {
 	// Show the reasons and classes at 0 before the first one happens, so
 	// queries and dashboards see them from the start.
 	LogsReceived.WithLabelValues("single")
+	LogsReceived.WithLabelValues("bulk")
 	for _, r := range []string{"unsupported_media_type", "invalid_json", "too_large", "validation_failed", "queue_full", "shutting_down"} {
 		LogsRejected.WithLabelValues(r)
 	}

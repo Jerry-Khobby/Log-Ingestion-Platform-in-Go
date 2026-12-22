@@ -39,6 +39,7 @@ func NewHandler(q Enqueuer, limits Limits) *Handler {
 // Routes registers the handler's endpoints on mux.
 func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/logs", h.createLog)
+	mux.HandleFunc("POST /api/v1/logs/bulk", h.createLogs)
 }
 
 func (h *Handler) createLog(w http.ResponseWriter, r *http.Request) {
