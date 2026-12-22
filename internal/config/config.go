@@ -20,6 +20,7 @@ type Config struct {
 	MaxBodyBytes     int
 	MaxMessageBytes  int
 	MaxMetadataBytes int
+	MaxBulkEvents    int
 
 	MaxAttempts    int // tries per database write, including the first
 	RetryBaseDelay time.Duration
@@ -87,6 +88,9 @@ func Load() (Config, error) {
 	if cfg.MaxMetadataBytes, err = getInt("MAX_METADATA_BYTES", 16<<10); err != nil {
 		return Config{}, err
 	}
+	if cfg.MaxBulkEvents, err = getInt("MAX_BULK_EVENTS", 1000); err != nil {
+		return Config{}, err
+	}
 	if cfg.FailedBatchCapacity, err = getInt("FAILED_BATCH_CAPACITY", 100); err != nil {
 		return Config{}, err
 	}
@@ -111,6 +115,9 @@ func Load() (Config, error) {
 	}
 	if cfg.MaxBodyBytes < 1 || cfg.MaxMessageBytes < 1 || cfg.MaxMetadataBytes < 1 {
 		return Config{}, fmt.Errorf("MAX_BODY_BYTES, MAX_MESSAGE_BYTES and MAX_METADATA_BYTES must be at least 1")
+	}
+	if cfg.MaxBulkEvents < 1 || cfg.MaxBulkEvents > 10000 {
+		return Config{}, fmt.Errorf("MAX_BULK_EVENTS must be between 1 and 10000")
 	}
 	if cfg.FailedBatchCapacity < 1 {
 		return Config{}, fmt.Errorf("FAILED_BATCH_CAPACITY must be at least 1")

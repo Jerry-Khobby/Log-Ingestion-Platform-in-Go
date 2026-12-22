@@ -66,11 +66,12 @@ type Limits struct {
 	MaxBodyBytes     int64 // the whole request body
 	MaxMessageBytes  int
 	MaxMetadataBytes int // metadata as JSON
+	MaxBulkEvents    int // events in one bulk request
 }
 
 // DefaultLimits are the limits used when no settings override them.
 func DefaultLimits() Limits {
-	return Limits{MaxBodyBytes: 1 << 20, MaxMessageBytes: 8 << 10, MaxMetadataBytes: 16 << 10}
+	return Limits{MaxBodyBytes: 1 << 20, MaxMessageBytes: 8 << 10, MaxMetadataBytes: 16 << 10, MaxBulkEvents: 1000}
 }
 
 // Validate checks every field. It returns nil if the event is valid,

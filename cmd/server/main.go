@@ -79,6 +79,7 @@ func main() {
 		MaxBodyBytes:     int64(cfg.MaxBodyBytes),
 		MaxMessageBytes:  cfg.MaxMessageBytes,
 		MaxMetadataBytes: cfg.MaxMetadataBytes,
+		MaxBulkEvents:    cfg.MaxBulkEvents,
 	}).Routes(mux)
 	if store.reader != nil {
 		logs.NewReadHandler(store.reader).Routes(mux)
