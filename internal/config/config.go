@@ -2,14 +2,20 @@ package config
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"strconv"
+	"strings"
 	"time"
+
+	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/logging"
 )
 
 // Config holds every setting the server needs.
 type Config struct {
 	Port           string
+	LogFormat      string // json or text
+	LogLevel       string // debug, info, warn or error
 	QueueCapacity  int
 	WorkerCount    int
 	EnqueueTimeout time.Duration
@@ -46,6 +52,11 @@ func Load() (Config, error) {
 	var err error
 
 	cfg.Port = getString("APP_PORT", "8080")
+	cfg.LogFormat = strings.ToLower(getString("LOG_FORMAT", "json"))
+	cfg.LogLevel = strings.ToLower(getString("LOG_LEVEL", "info"))
+	if _, err := logging.New(io.Discard, cfg.LogFormat, cfg.LogLevel); err != nil {
+		return Config{}, fmt.Errorf("LOG_FORMAT or LOG_LEVEL: %w", err)
+	}
 	cfg.DataDir = getString("DATA_DIR", "data")
 	cfg.Storage = getString("STORAGE", "file")
 	cfg.DatabaseURL = getString("DATABASE_URL", "")
