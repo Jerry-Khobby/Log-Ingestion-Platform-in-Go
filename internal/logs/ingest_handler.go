@@ -68,9 +68,8 @@ func (h *Handler) createLog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. Tidy up, then check the rules.
-	e.Normalize()
-	if err := e.Validate(h.limits); err != nil {
+	// 3. Tidy up, check the rules and fill in the fields the server owns.
+	if err := h.prepare(&e); err != nil {
 		var verr *ValidationError
 		if errors.As(err, &verr) {
 			metrics.LogsRejected.WithLabelValues("validation_failed").Inc()
@@ -81,36 +80,47 @@ func (h *Handler) createLog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 4. Fill in the fields the server owns.
-	id, err := uuid.NewV7()
-	if err != nil {
-		writeError(w, r, http.StatusInternalServerError, "internal_error", "could not generate an ID", nil)
-		return
-	}
-	e.ID = id.String()
-	e.IngestedAt = time.Now().UTC()
-
-	// 5. Hand the event over for processing.
+	// 4. Hand the event over for processing.
 	if err := h.queue.Enqueue(r.Context(), e); err != nil {
+		code, message := enqueueFailure(err)
+		metrics.LogsRejected.WithLabelValues(code).Inc()
 		w.Header().Set("Retry-After", "1") // seconds
-		if errors.Is(err, ErrShuttingDown) {
-			metrics.LogsRejected.WithLabelValues("shutting_down").Inc()
-			writeError(w, r, http.StatusServiceUnavailable, "shutting_down", "the server is shutting down, try again shortly", nil)
-			return
-		}
-		metrics.LogsRejected.WithLabelValues("queue_full").Inc()
-		writeError(w, r, http.StatusServiceUnavailable, "queue_full", "the server is busy, try again shortly", nil)
+		writeError(w, r, http.StatusServiceUnavailable, code, message, nil)
 		return
 	}
 
 	metrics.LogsAccepted.Inc()
 
-	// 6. Tell the client it was accepted.
+	// 5. Tell the client it was accepted.
 	writeJSON(w, http.StatusAccepted, acceptedResponse{
 		Status:  "accepted",
 		Message: "Log event accepted for processing",
 		EventID: e.ID,
 	})
+}
+
+// prepare tidies and checks an event, then gives it an ID and ingest time.
+// It returns a *ValidationError if the event breaks a rule.
+func (h *Handler) prepare(e *LogEvent) error {
+	e.Normalize()
+	if err := e.Validate(h.limits); err != nil {
+		return err
+	}
+	id, err := uuid.NewV7()
+	if err != nil {
+		return fmt.Errorf("generating an ID: %w", err)
+	}
+	e.ID = id.String()
+	e.IngestedAt = time.Now().UTC()
+	return nil
+}
+
+// enqueueFailure turns a queue error into an error code and message.
+func enqueueFailure(err error) (code, message string) {
+	if errors.Is(err, ErrShuttingDown) {
+		return "shutting_down", "the server is shutting down, try again shortly"
+	}
+	return "queue_full", "the server is busy, try again shortly"
 }
 
 // ---------- response helpers ----------
