@@ -141,6 +141,50 @@ Severity must be one of `DEBUG`, `INFO`, `WARNING`, `ERROR`, `FATAL`.
 
 Text fields, including keys and values inside `metadata`, must not contain the NUL character (`\u0000`), because PostgreSQL can't store it.
 
+### Send many events at once
+
+`POST /api/v1/logs/bulk` takes up to 1,000 events in one request, under the same 1 MiB body limit:
+
+```bash
+curl -X POST http://localhost:8080/api/v1/logs/bulk \
+  -H "Content-Type: application/json" \
+  -d '{
+    "events": [
+      { "service_name": "payment-service", "severity": "INFO", "message": "Payment started", "event_timestamp": "2026-12-10T10:30:00Z" },
+      { "service_name": "payment-service", "severity": "INFO", "event_timestamp": "2026-12-10T10:30:01Z" }
+    ]
+  }'
+```
+
+Each event is checked on its own, so one bad event doesn't reject the others. The response has a result for every event, by its position in `events`:
+
+```json
+{
+  "status": "partial",
+  "accepted": 1,
+  "rejected": 1,
+  "results": [
+    { "index": 0, "status": "accepted", "event_id": "generated-uuid" },
+    { "index": 1, "status": "rejected",
+      "error": { "code": "validation_failed", "message": "event has invalid fields",
+                 "details": [{ "field": "message", "issue": "is required" }] } }
+  ]
+}
+```
+
+`status` is `accepted`, `partial` or `rejected`. An event can be rejected with `invalid_json`, `validation_failed`, `queue_full` or `shutting_down`.
+
+Every event is checked before any is queued, then the valid ones are queued in order. If the queue fills up partway, every remaining valid event gets `queue_full`, so you can resend exactly those.
+
+| Status | When |
+| --- | --- |
+| `202` | At least one event was accepted |
+| `422` | Every event is invalid |
+| `503` | No event was accepted because the queue is full or the server is shutting down. Has `Retry-After` |
+| `400`, `413`, `415` | The whole request is wrong: not JSON, no events, too many events, too large, or the wrong `Content-Type`. Uses the usual error format |
+
+`Retry-After` is also set on a `202` when some events got `queue_full` or `shutting_down`.
+
 ### Read stored events
 
 ```bash
@@ -278,6 +322,7 @@ Settings come from environment variables:
 | `MAX_BODY_BYTES` | `1048576` | Largest request body, in bytes |
 | `MAX_MESSAGE_BYTES` | `8192` | Longest `message`, in bytes |
 | `MAX_METADATA_BYTES` | `16384` | Largest `metadata`, in bytes of JSON |
+| `MAX_BULK_EVENTS` | `1000` | Most events in one bulk request (1–10000) |
 | `SHUTDOWN_DELAY` | `0s` | How long to keep answering with `/ready` at `503` before shutting down. If you set it, raise `stop_grace_period` in `docker-compose.yml` by the same amount |
 
 When running with `go run`, the database is at `localhost`:
