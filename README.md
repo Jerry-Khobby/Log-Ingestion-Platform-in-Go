@@ -47,6 +47,7 @@ log-ingestion/
 ├── internal/
 │   ├── config/            # reads settings from environment variables
 │   ├── health/            # readiness check
+│   ├── logging/           # structured JSON or text logger
 │   ├── metrics/           # Prometheus metrics
 │   ├── middleware/        # request IDs, access logs, panic recovery
 │   ├── logs/              # LogEvent type, validation, HTTP handlers
@@ -297,6 +298,23 @@ Every response has an `X-Request-ID` header, and the server logs one line per re
 
 Useful queries: `rate(logs_persisted_total[1m])` for events saved per second, and `queue_length / queue_capacity` for how full the queue is.
 
+### Server logs
+
+The server writes one JSON object per line to standard output:
+
+```json
+{"time":"2026-12-22T20:05:46.123Z","level":"INFO","msg":"request","request_id":"bulk-e2e-1","method":"POST","route":"/api/v1/logs/bulk","path":"/api/v1/logs/bulk","status":202,"bytes":383,"duration_ms":1.596,"remote":"172.24.0.1:55148"}
+```
+
+| Level | What is logged |
+| --- | --- |
+| `DEBUG` | Every saved batch, and how full the queue is every 2 seconds |
+| `INFO` | Startup, shutdown, and one line per request (successful `/health`, `/ready` and `/metrics` calls are skipped) |
+| `WARN` | Retried database writes, events the database rejected (dead letters), an unreachable database |
+| `ERROR` | Failed or lost batches, failed queries, handler panics with their stack trace |
+
+Set `LOG_FORMAT=text` for `key=value` lines that are easier to read in a terminal, and `LOG_LEVEL=debug` to see every batch. Event messages and metadata are never logged, because they may contain personal data.
+
 ## Configuration
 
 Settings come from environment variables:
@@ -304,6 +322,8 @@ Settings come from environment variables:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `APP_PORT` | `8080` | Port the HTTP server listens on |
+| `LOG_FORMAT` | `json` | `json` or `text` |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn` or `error` |
 | `STORAGE` | `file` | Where batches are saved: `file` or `postgres` (Docker Compose uses `postgres`) |
 | `DATABASE_URL` | none | PostgreSQL connection string, required when `STORAGE=postgres` |
 | `DB_MAX_CONNECTIONS` | `10` | Size of the connection pool; at least `WORKER_COUNT` |
