@@ -53,6 +53,9 @@ log-ingestion/
 │   ├── logs/              # LogEvent type, validation, HTTP handlers
 │   ├── pipeline/          # buffered channel and batching workers
 │   └── storage/           # batch writers: JSON file and PostgreSQL
+├── deployments/
+│   ├── prometheus/        # scrape config
+│   └── grafana/           # data source and dashboard, loaded on startup
 ├── migrations/            # numbered SQL migrations (up and down)
 ├── Dockerfile
 └── docker-compose.yml
@@ -80,7 +83,20 @@ go run ./cmd/server
 docker compose up --build
 ```
 
-The API is then available at `http://localhost:8080`.
+This starts:
+
+| Service | Address | What it is |
+| --- | --- | --- |
+| API | `http://localhost:8080` | The ingestion service |
+| Grafana | `http://localhost:3000` | The dashboard, open without logging in (`admin` / `admin` to change settings) |
+| Prometheus | `http://localhost:9090` | Collects the API's metrics every 5 seconds |
+| PostgreSQL | `localhost:5432` | User, password and database are all `logs` |
+
+To see the dashboard move, send some traffic:
+
+```bash
+go run ./cmd/producer -rate 200 -count 20000
+```
 
 ### Database migrations
 
@@ -297,6 +313,23 @@ Every response has an `X-Request-ID` header, and the server logs one line per re
 | `http_requests_total`, `http_request_duration_seconds` | Requests by route and status code, and their latency |
 
 Useful queries: `rate(logs_persisted_total[1m])` for events saved per second, and `queue_length / queue_capacity` for how full the queue is.
+
+### Dashboard
+
+Grafana opens on the **Log ingestion** dashboard, which refreshes every 5 seconds:
+
+| Panel | What to look for |
+| --- | --- |
+| Events saved per second, queue utilisation, failed and lost events | The headline numbers. Lost events should always be 0 |
+| Accepted vs saved per second | If accepted stays above saved, the backlog is growing |
+| Queue utilisation | Above the 80% line, the queue may soon refuse events with `503` |
+| Events per batch, flushes by reason | Larger batches mean fewer writes. Mostly `timer` flushes means light traffic |
+| Batch write duration | p50, p95 and p99 time to save one batch |
+| Ingest latency and end-to-end lag | How fast the API answers, and how long until an event is saved |
+| Rejections, storage errors and retries | Bad requests by reason, and database trouble |
+| Database connections in use | Stuck at `DB_MAX_CONNECTIONS` means writes are waiting for a connection |
+
+The dashboard is stored in [deployments/grafana/dashboards/log-ingestion.json](deployments/grafana/dashboards/log-ingestion.json). Changes made in Grafana can't be saved, so edit that file and restart Grafana instead.
 
 ### Server logs
 
