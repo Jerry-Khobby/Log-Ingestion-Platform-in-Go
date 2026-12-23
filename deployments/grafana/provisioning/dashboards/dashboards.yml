@@ -1,0 +1,10 @@
+# Loads every dashboard JSON file in /var/lib/grafana/dashboards on startup.
+apiVersion: 1
+
+providers:
+  - name: log-ingestion
+    folder: ""
+    type: file
+    allowUiUpdates: false # edit the JSON file instead, so changes are kept in git
+    options:
+      path: /var/lib/grafana/dashboards
