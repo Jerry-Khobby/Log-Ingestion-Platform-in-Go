@@ -1,0 +1,9 @@
+# Prometheus reads the app's /metrics every 5 seconds.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: log-ingestion
+    static_configs:
+      - targets: ["app:8080"] # the app's service name in docker-compose.yml
