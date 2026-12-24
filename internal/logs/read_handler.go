@@ -36,19 +36,35 @@ type Filter struct {
 	Severity    Severity
 	StartTime   time.Time // inclusive
 	EndTime     time.Time // exclusive
-	Page        int       // starts at 1
 	Limit       int
+
+	// A page is chosen either by number or by cursor, never both.
+	Page  int     // starts at 1; 0 when After is set
+	After *Cursor // list the events that come after this one
 }
 
-// Offset is how many events come before this page.
-func (f Filter) Offset() int64 { return int64(f.Page-1) * int64(f.Limit) }
+// Offset is how many events come before this page when paging by number.
+func (f Filter) Offset() int64 {
+	if f.Page < 1 {
+		return 0
+	}
+	return int64(f.Page-1) * int64(f.Limit)
+}
+
+// ListResult is one page of events.
+type ListResult struct {
+	Events  []LogEvent
+	Total   int64 // every match; only counted when paging by number
+	HasMore bool  // whether another page follows
+}
 
 // LogReader finds stored events.
 type LogReader interface {
 	// GetLog returns ErrNotFound if no event has this ID.
 	GetLog(ctx context.Context, id string) (LogEvent, error)
-	// ListLogs returns one page, newest first, and the total number of matches.
-	ListLogs(ctx context.Context, f Filter) ([]LogEvent, int64, error)
+	// ListLogs returns one page, newest first. It counts every match only
+	// when f.After is nil, because counting is the slow part on a big table.
+	ListLogs(ctx context.Context, f Filter) (ListResult, error)
 }
 
 // ReadHandler serves the endpoints that read events back.
@@ -72,10 +88,13 @@ type listResponse struct {
 	Pagination pagination `json:"pagination"`
 }
 
+// pagination has page and total only when paging by number. next_cursor is
+// null on the last page.
 type pagination struct {
-	Page  int   `json:"page"`
-	Limit int   `json:"limit"`
-	Total int64 `json:"total"`
+	Page       *int    `json:"page,omitempty"`
+	Limit      int     `json:"limit"`
+	Total      *int64  `json:"total,omitempty"`
+	NextCursor *string `json:"next_cursor"`
 }
 
 func (h *ReadHandler) listLogs(w http.ResponseWriter, r *http.Request) {
@@ -93,19 +112,27 @@ func (h *ReadHandler) listLogs(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), queryTimeout)
 	defer cancel()
 
-	events, total, err := h.reader.ListLogs(ctx, filter)
+	res, err := h.reader.ListLogs(ctx, filter)
 	if err != nil {
 		slog.Error("listing logs failed", "request_id", middleware.RequestIDFrom(r.Context()), "error", err)
 		writeError(w, r, http.StatusInternalServerError, "internal_error", "could not read log events", nil)
 		return
 	}
+	events := res.Events
 	if events == nil {
 		events = []LogEvent{} // so an empty page is [] in JSON, not null
 	}
-	writeJSON(w, http.StatusOK, listResponse{
-		Data:       events,
-		Pagination: pagination{Page: filter.Page, Limit: filter.Limit, Total: total},
-	})
+
+	p := pagination{Limit: filter.Limit}
+	if filter.After == nil {
+		page, total := filter.Page, res.Total
+		p.Page, p.Total = &page, &total
+	}
+	if res.HasMore && len(events) > 0 {
+		next := CursorAfter(events[len(events)-1]).String()
+		p.NextCursor = &next
+	}
+	writeJSON(w, http.StatusOK, listResponse{Data: events, Pagination: p})
 }
 
 func (h *ReadHandler) getLog(w http.ResponseWriter, r *http.Request) {
@@ -131,7 +158,7 @@ func (h *ReadHandler) getLog(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, e)
 }
 
-var queryParams = []string{"service_name", "severity", "start_time", "end_time", "page", "limit"}
+var queryParams = []string{"service_name", "severity", "start_time", "end_time", "page", "limit", "cursor"}
 
 // parseFilter reads the query parameters and reports every problem it finds.
 func parseFilter(params url.Values) (Filter, []FieldError) {
@@ -188,6 +215,17 @@ func parseFilter(params url.Values) (Filter, []FieldError) {
 			add("page", "must be a whole number, at least 1")
 		}
 		f.Page = int(n)
+	}
+	if v := params.Get("cursor"); v != "" {
+		c, err := ParseCursor(v)
+		switch {
+		case err != nil:
+			add("cursor", "is not a valid cursor; use next_cursor from the previous page")
+		case params.Has("page"):
+			add("cursor", "can't be combined with page")
+		default:
+			f.After, f.Page = &c, 0
+		}
 	}
 	if v := params.Get("limit"); v != "" {
 		n, err := strconv.Atoi(v)

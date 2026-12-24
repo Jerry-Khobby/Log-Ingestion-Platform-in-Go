@@ -16,6 +16,7 @@ const knownID = "01a27ff4-551d-782d-bfe0-491e3c0935d7"
 // fakeReader returns fixed results and remembers the last filter.
 type fakeReader struct {
 	events []LogEvent
+	more   bool
 	err    error
 	filter Filter
 	called bool
@@ -32,10 +33,10 @@ func (f *fakeReader) GetLog(ctx context.Context, id string) (LogEvent, error) {
 	return LogEvent{ID: id}, nil
 }
 
-func (f *fakeReader) ListLogs(ctx context.Context, filter Filter) ([]LogEvent, int64, error) {
+func (f *fakeReader) ListLogs(ctx context.Context, filter Filter) (ListResult, error) {
 	f.called = true
 	f.filter = filter
-	return f.events, int64(len(f.events)), f.err
+	return ListResult{Events: f.events, Total: int64(len(f.events)), HasMore: f.more}, f.err
 }
 
 func get(r LogReader, target string) *httptest.ResponseRecorder {
@@ -100,8 +101,9 @@ func TestListLogsParsesFilter(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if len(body.Data) != 1 || body.Pagination != (pagination{Page: 3, Limit: 20, Total: 1}) {
-		t.Errorf("body = %+v", body)
+	p := body.Pagination
+	if len(body.Data) != 1 || p.Page == nil || *p.Page != 3 || p.Limit != 20 || p.Total == nil || *p.Total != 1 || p.NextCursor != nil {
+		t.Errorf("body = %s", rec.Body)
 	}
 }
 
@@ -135,6 +137,8 @@ func TestListLogsRejectsBadQuery(t *testing.T) {
 		{"sevrity=ERROR", "sevrity"},
 		{"service_name=%00", "service_name"},
 		{"service_name=%FF", "service_name"},
+		{"cursor=not-a-cursor", "cursor"},
+		{"cursor=" + Cursor{Timestamp: time.Now(), ID: knownID}.String() + "&page=2", "cursor"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.query, func(t *testing.T) {
@@ -159,6 +163,39 @@ func TestListLogsRejectsBadQuery(t *testing.T) {
 
 	if rec := get(&fakeReader{}, "/api/v1/logs?service_name=%zz"); rec.Code != 400 {
 		t.Errorf("malformed query: status = %d, want 400", rec.Code)
+	}
+}
+
+func TestListLogsCursor(t *testing.T) {
+	at := time.Date(2026, 12, 10, 10, 30, 0, 123456000, time.UTC)
+	last := LogEvent{ID: knownID, EventTimestamp: at}
+
+	// A first page with more to come gives a cursor for the last event.
+	r := &fakeReader{events: []LogEvent{{ID: "x"}, last}, more: true}
+	var first listResponse
+	if err := json.Unmarshal(get(r, "/api/v1/logs?limit=2").Body.Bytes(), &first); err != nil {
+		t.Fatal(err)
+	}
+	if first.Pagination.NextCursor == nil || first.Pagination.Total == nil {
+		t.Fatalf("pagination = %+v, want a next_cursor and a total", first.Pagination)
+	}
+
+	// Following the cursor asks for the events after that one, and only
+	// returns the limit and the next cursor.
+	r = &fakeReader{events: []LogEvent{{ID: "y"}}}
+	rec := get(r, "/api/v1/logs?limit=2&severity=ERROR&cursor="+*first.Pagination.NextCursor)
+	if rec.Code != 200 {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body)
+	}
+	if r.filter.After == nil || !r.filter.After.Timestamp.Equal(at) || r.filter.After.ID != knownID {
+		t.Fatalf("after = %+v, want the last event's timestamp and ID", r.filter.After)
+	}
+	if r.filter.Page != 0 || r.filter.Severity != SeverityError || r.filter.Limit != 2 {
+		t.Errorf("filter = %+v", r.filter)
+	}
+	want := `"pagination":{"limit":2,"next_cursor":null}`
+	if !strings.Contains(rec.Body.String(), want) {
+		t.Errorf("body = %s, want %s", rec.Body, want)
 	}
 }
 

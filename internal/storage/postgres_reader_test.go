@@ -71,17 +71,51 @@ func TestPostgresListLogs(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			events, total, err := w.Reader().ListLogs(ctx, tt.filter)
+			res, err := w.Reader().ListLogs(ctx, tt.filter)
 			if err != nil {
 				t.Fatal(err)
 			}
 			var got []string
-			for _, e := range events {
+			for _, e := range res.Events {
 				got = append(got, e.Message)
 			}
-			if !reflect.DeepEqual(got, tt.want) || total != tt.total {
-				t.Errorf("got %v (total %d), want %v (total %d)", got, total, tt.want, tt.total)
+			if !reflect.DeepEqual(got, tt.want) || res.Total != tt.total {
+				t.Errorf("got %v (total %d), want %v (total %d)", got, res.Total, tt.want, tt.total)
 			}
 		})
+	}
+
+	// Walking with a cursor visits every match once, in the same order, and
+	// stops with no more pages.
+	walk := func(f logs.Filter) []string {
+		var got []string
+		for range 10 {
+			res, err := w.Reader().ListLogs(ctx, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Total != 0 && f.After != nil {
+				t.Error("counted matches while paging by cursor")
+			}
+			for _, e := range res.Events {
+				got = append(got, e.Message)
+			}
+			if !res.HasMore {
+				return got
+			}
+			c := logs.CursorAfter(res.Events[len(res.Events)-1])
+			f.After, f.Page = &c, 0
+		}
+		t.Fatal("cursor walk did not end")
+		return nil
+	}
+	if got := walk(logs.Filter{Page: 1, Limit: 2}); !reflect.DeepEqual(got, []string{"d2", "d1", "c", "b", "a"}) {
+		t.Errorf("cursor walk = %v", got)
+	}
+	if got := walk(logs.Filter{Severity: logs.SeverityError, Page: 1, Limit: 1}); !reflect.DeepEqual(got, []string{"d2", "d1", "b"}) {
+		t.Errorf("filtered cursor walk = %v", got)
+	}
+	if got := walk(logs.Filter{Page: 1, Limit: 5}); len(got) != 5 {
+		t.Errorf("a full page with nothing after it = %v, want 5 events and no more pages", got)
 	}
 }

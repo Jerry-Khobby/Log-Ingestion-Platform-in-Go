@@ -38,28 +38,41 @@ func (r *PostgresReader) GetLog(ctx context.Context, id string) (logs.LogEvent, 
 	return e, nil
 }
 
-// ListLogs returns one page of matching events, newest first, and how many
-// events match in total.
-func (r *PostgresReader) ListLogs(ctx context.Context, f logs.Filter) ([]logs.LogEvent, int64, error) {
+// ListLogs returns one page of matching events, newest first. Paging by
+// number also counts every match; paging by cursor skips that.
+func (r *PostgresReader) ListLogs(ctx context.Context, f logs.Filter) (logs.ListResult, error) {
+	var res logs.ListResult
 	where, args := whereClause(f)
 
-	var total int64
-	if err := r.pool.QueryRow(ctx, `SELECT count(*) FROM logs`+where, args...).Scan(&total); err != nil {
-		return nil, 0, fmt.Errorf("counting events: %w", err)
+	if f.After == nil {
+		if err := r.pool.QueryRow(ctx, `SELECT count(*) FROM logs`+where, args...).Scan(&res.Total); err != nil {
+			return logs.ListResult{}, fmt.Errorf("counting events: %w", err)
+		}
 	}
 
 	// id breaks ties between equal timestamps, so no event moves between pages.
-	query := fmt.Sprintf(`%s%s ORDER BY event_timestamp DESC, id DESC LIMIT $%d OFFSET $%d`,
-		selectLogs, where, len(args)+1, len(args)+2)
-	rows, err := r.pool.Query(ctx, query, append(args, f.Limit, f.Offset())...)
+	// "logs." means the uuid column, not the id::text in the SELECT list, so an
+	// index on (event_timestamp, id) can return rows already sorted.
+	// One extra row shows whether another page follows.
+	query := fmt.Sprintf(`%s%s ORDER BY logs.event_timestamp DESC, logs.id DESC LIMIT $%d`, selectLogs, where, len(args)+1)
+	args = append(args, f.Limit+1)
+	if f.After == nil {
+		query += fmt.Sprintf(` OFFSET $%d`, len(args)+1)
+		args = append(args, f.Offset())
+	}
+	rows, err := r.pool.Query(ctx, query, args...)
 	if err != nil {
-		return nil, 0, fmt.Errorf("querying events: %w", err)
+		return logs.ListResult{}, fmt.Errorf("querying events: %w", err)
 	}
 	events, err := pgx.CollectRows(rows, scanEvent)
 	if err != nil {
-		return nil, 0, fmt.Errorf("reading events: %w", err)
+		return logs.ListResult{}, fmt.Errorf("reading events: %w", err)
 	}
-	return events, total, nil
+	if len(events) > f.Limit {
+		events, res.HasMore = events[:f.Limit], true
+	}
+	res.Events = events
+	return res, nil
 }
 
 // whereClause includes only the filters that are set, so Postgres can pick the
@@ -83,6 +96,12 @@ func whereClause(f logs.Filter) (string, []any) {
 	}
 	if !f.EndTime.IsZero() {
 		add("event_timestamp <", f.EndTime)
+	}
+	if f.After != nil {
+		// A row comparison, so an index on (event_timestamp, id) can seek
+		// straight to the cursor instead of skipping rows like OFFSET does.
+		args = append(args, f.After.Timestamp, f.After.ID)
+		conditions = append(conditions, fmt.Sprintf("(event_timestamp, id) < ($%d, $%d::uuid)", len(args)-1, len(args)))
 	}
 
 	if len(conditions) == 0 {
