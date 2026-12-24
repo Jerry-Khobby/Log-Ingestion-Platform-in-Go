@@ -221,8 +221,9 @@ All list parameters are optional:
 | `service_name` | Exact service name |
 | `severity` | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `FATAL` |
 | `start_time`, `end_time` | RFC 3339 times compared with `event_timestamp`. The start is included and the end is not. At most 31 days apart when both are given |
-| `page` | Page number, from 1 (the default) |
 | `limit` | Events per page, 1 to 200 (default 50) |
+| `cursor` | Where to continue: the `next_cursor` from the previous page |
+| `page` | Page number, from 1 (the default). Can't be combined with `cursor` |
 
 List response (`200 OK`):
 
@@ -239,9 +240,25 @@ List response (`200 OK`):
       "ingested_at": "2026-12-10T10:30:01.5Z"
     }
   ],
-  "pagination": { "page": 1, "limit": 50, "total": 1 }
+  "pagination": { "page": 1, "limit": 50, "total": 1, "next_cursor": null }
 }
 ```
+
+#### Paging through results
+
+Use `next_cursor` to get the next page. Keep the same filters and `limit`, and stop when `next_cursor` is `null`:
+
+```bash
+curl "http://localhost:8080/api/v1/logs?severity=ERROR&limit=100"
+# "pagination": { "page": 1, "limit": 100, "total": 5230, "next_cursor": "MjAyNi0xMi0x..." }
+
+curl "http://localhost:8080/api/v1/logs?severity=ERROR&limit=100&cursor=MjAyNi0xMi0x..."
+# "pagination": { "limit": 100, "next_cursor": "MjAyNi0xMi0x..." }
+```
+
+A cursor marks the last event you received, so every page takes the same time however deep you go, and new events never shift results between pages. A page number makes the database step over every earlier event: on 2 million rows, page 2,001 took about 350 ms by number and under 1 ms by cursor. Pages fetched by cursor don't include `page` or `total`, because counting every match is the slow part.
+
+Each filter has an index ending in `(event_timestamp, id)`, so a page is read straight from the index with no sorting. [Migration 004](migrations/004_keyset_pagination_indexes.up.sql) explains the choice.
 
 Errors: `400 invalid_query` (with the problem parameters listed), `400 invalid_id`, `404 not_found`.
 
