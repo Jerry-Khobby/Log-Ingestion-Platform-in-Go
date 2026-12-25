@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -27,6 +28,11 @@ type Config struct {
 	MaxMessageBytes  int
 	MaxMetadataBytes int
 	MaxBulkEvents    int
+
+	// APIKeys maps a client's name to its key. Empty means auth is off.
+	APIKeys        map[string]string
+	RateLimitRPS   float64 // requests per second per key
+	RateLimitBurst int
 
 	MaxAttempts    int // tries per database write, including the first
 	RetryBaseDelay time.Duration
@@ -102,6 +108,15 @@ func Load() (Config, error) {
 	if cfg.MaxBulkEvents, err = getInt("MAX_BULK_EVENTS", 1000); err != nil {
 		return Config{}, err
 	}
+	if cfg.APIKeys, err = parseAPIKeys(os.Getenv("API_KEYS")); err != nil {
+		return Config{}, err
+	}
+	if cfg.RateLimitRPS, err = getFloat("RATE_LIMIT_RPS", 100); err != nil {
+		return Config{}, err
+	}
+	if cfg.RateLimitBurst, err = getInt("RATE_LIMIT_BURST", 200); err != nil {
+		return Config{}, err
+	}
 	if cfg.FailedBatchCapacity, err = getInt("FAILED_BATCH_CAPACITY", 100); err != nil {
 		return Config{}, err
 	}
@@ -126,6 +141,9 @@ func Load() (Config, error) {
 	}
 	if cfg.MaxBodyBytes < 1 || cfg.MaxMessageBytes < 1 || cfg.MaxMetadataBytes < 1 {
 		return Config{}, fmt.Errorf("MAX_BODY_BYTES, MAX_MESSAGE_BYTES and MAX_METADATA_BYTES must be at least 1")
+	}
+	if cfg.RateLimitRPS <= 0 || cfg.RateLimitBurst < 1 {
+		return Config{}, fmt.Errorf("RATE_LIMIT_RPS must be greater than zero and RATE_LIMIT_BURST at least 1")
 	}
 	if cfg.MaxBulkEvents < 1 || cfg.MaxBulkEvents > 10000 {
 		return Config{}, fmt.Errorf("MAX_BULK_EVENTS must be between 1 and 10000")
@@ -177,6 +195,48 @@ func getInt(key string, fallback int) (int, error) {
 		return 0, fmt.Errorf("%s must be a whole number, got %q", key, v)
 	}
 	return n, nil
+}
+
+func getFloat(key string, fallback float64) (float64, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback, nil
+	}
+	n, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+		return 0, fmt.Errorf("%s must be a number, got %q", key, v)
+	}
+	return n, nil
+}
+
+// minKeyLength keeps keys long enough that guessing one is hopeless.
+const minKeyLength = 16
+
+// parseAPIKeys reads "name:key,name:key". Errors name the client but never
+// include a key, because they end up in logs.
+func parseAPIKeys(s string) (map[string]string, error) {
+	keys := map[string]string{}
+	seen := map[string]bool{}
+	for _, pair := range strings.Split(s, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		name, key, ok := strings.Cut(pair, ":")
+		name, key = strings.TrimSpace(name), strings.TrimSpace(key)
+		switch {
+		case !ok || name == "":
+			return nil, fmt.Errorf("API_KEYS: each entry must look like name:key")
+		case len(key) < minKeyLength:
+			return nil, fmt.Errorf("API_KEYS: the key for %q must be at least %d characters", name, minKeyLength)
+		case keys[name] != "":
+			return nil, fmt.Errorf("API_KEYS: %q appears twice", name)
+		case seen[key]:
+			return nil, fmt.Errorf("API_KEYS: the key for %q is also used by another client", name)
+		}
+		keys[name], seen[key] = key, true
+	}
+	return keys, nil
 }
 
 func getDuration(key string, fallback time.Duration) (time.Duration, error) {
