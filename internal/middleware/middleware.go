@@ -4,6 +4,7 @@ package middleware
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -75,9 +76,7 @@ func Recover(next http.Handler) http.Handler {
 			if rec.status != 0 {
 				return // the response has started, so it can't be replaced
 			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte(`{"error":{"code":"internal_error","message":"something went wrong","request_id":"` + id + `"}}` + "\n"))
+			writeError(w, r, http.StatusInternalServerError, "internal_error", "something went wrong")
 		}()
 		next.ServeHTTP(rec, r)
 	})
@@ -87,11 +86,28 @@ func Recover(next http.Handler) http.Handler {
 // are only logged when they fail.
 var quietRoutes = map[string]bool{"/health": true, "/ready": true, "/metrics": true}
 
+// requestInfo collects facts that handlers further in learn, such as the
+// API key's name, so the access log can include them.
+type requestInfo struct {
+	client string
+}
+
+type infoKey struct{}
+
+// setClient records the name of the API key that made the request.
+func setClient(ctx context.Context, name string) {
+	if info, ok := ctx.Value(infoKey{}).(*requestInfo); ok {
+		info.client = name
+	}
+}
+
 // AccessLog writes one structured line per request when it ends.
 func AccessLog(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rec := &recorder{ResponseWriter: w}
+		info := &requestInfo{}
+		r = r.WithContext(context.WithValue(r.Context(), infoKey{}, info))
 		next.ServeHTTP(rec, r)
 
 		status := rec.code()
@@ -99,17 +115,35 @@ func AccessLog(next http.Handler) http.Handler {
 		if quietRoutes[route] && status < 400 {
 			return
 		}
-		slog.Info("request",
+		attrs := []any{
 			"request_id", RequestIDFrom(r.Context()),
 			"method", r.Method,
 			"route", route,
 			"path", r.URL.Path,
 			"status", status,
 			"bytes", rec.bytes,
-			"duration_ms", float64(time.Since(start).Microseconds())/1000,
+			"duration_ms", float64(time.Since(start).Microseconds()) / 1000,
 			"remote", r.RemoteAddr,
-		)
+		}
+		if info.client != "" {
+			attrs = append(attrs, "client", info.client)
+		}
+		slog.Info("request", attrs...)
 	})
+}
+
+// writeError sends the API's error envelope from middleware.
+func writeError(w http.ResponseWriter, r *http.Request, status int, code, message string) {
+	type detail struct {
+		Code      string `json:"code"`
+		Message   string `json:"message"`
+		RequestID string `json:"request_id,omitempty"`
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(struct {
+		Error detail `json:"error"`
+	}{detail{code, message, RequestIDFrom(r.Context())}}) // the client may be gone; nothing to do
 }
 
 // Route is the pattern the request matched, such as /api/v1/logs/{id}, or
