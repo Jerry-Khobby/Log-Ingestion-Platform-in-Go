@@ -8,6 +8,7 @@ import (
 	"log"
 	"math/rand/v2"
 	"net/http"
+	"os"
 	"time"
 )
 
@@ -44,6 +45,7 @@ func main() {
 	url := flag.String("url", "http://localhost:8080/api/v1/logs", "ingestion endpoint")
 	rate := flag.Int("rate", 2, "events per second")
 	count := flag.Int("count", 0, "how many events to send (0 = until Ctrl+C)")
+	apiKey := flag.String("api-key", os.Getenv("API_KEY"), "API key to send, if the server needs one (default $API_KEY)")
 	flag.Parse()
 
 	if *rate < 1 {
@@ -76,7 +78,15 @@ func main() {
 			log.Fatalf("encoding event: %v", err)
 		}
 
-		resp, err := client.Post(*url, "application/json", bytes.NewReader(body))
+		req, err := http.NewRequest(http.MethodPost, *url, bytes.NewReader(body))
+		if err != nil {
+			log.Fatalf("building request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if *apiKey != "" {
+			req.Header.Set("X-API-Key", *apiKey)
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			log.Printf("send failed: %v", err)
 			continue
