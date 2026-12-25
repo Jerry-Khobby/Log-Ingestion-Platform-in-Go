@@ -77,8 +77,8 @@ func NewReadHandler(r LogReader) *ReadHandler {
 	return &ReadHandler{reader: r}
 }
 
-// Routes registers the handler's endpoints on mux.
-func (h *ReadHandler) Routes(mux *http.ServeMux) {
+// Routes registers the handler's endpoints on mux, which may add auth.
+func (h *ReadHandler) Routes(mux middleware.Router) {
 	mux.HandleFunc("GET /api/v1/logs", h.listLogs)
 	mux.HandleFunc("GET /api/v1/logs/{id}", h.getLog)
 }

@@ -36,8 +36,8 @@ func NewHandler(q Enqueuer, limits Limits) *Handler {
 	return &Handler{queue: q, limits: limits}
 }
 
-// Routes registers the handler's endpoints on mux.
-func (h *Handler) Routes(mux *http.ServeMux) {
+// Routes registers the handler's endpoints on mux, which may add auth.
+func (h *Handler) Routes(mux middleware.Router) {
 	mux.HandleFunc("POST /api/v1/logs", h.createLog)
 	mux.HandleFunc("POST /api/v1/logs/bulk", h.createLogs)
 }
