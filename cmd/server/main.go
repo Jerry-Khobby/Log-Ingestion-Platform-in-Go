@@ -83,15 +83,26 @@ func main() {
 	})
 	mux.Handle("GET /ready", readiness)
 	mux.Handle("GET /metrics", metrics.Handler())
-	mux.Handle("GET /api/v1/failed-batches", failedBatches)
+
+	// Everything under /api/v1 needs an API key when keys are configured.
+	var api middleware.Router = mux
+	if len(cfg.APIKeys) > 0 {
+		auth := middleware.NewAuth(cfg.APIKeys, cfg.RateLimitRPS, cfg.RateLimitBurst)
+		api = middleware.Protect(mux, auth.Wrap)
+		slog.Info("API key auth is on", "clients", len(cfg.APIKeys),
+			"rate_limit_rps", cfg.RateLimitRPS, "rate_limit_burst", cfg.RateLimitBurst)
+	} else {
+		slog.Warn("API key auth is off: anyone who can reach the server can use the API; set API_KEYS to require keys")
+	}
+	api.Handle("GET /api/v1/failed-batches", failedBatches)
 	logs.NewHandler(queue, logs.Limits{
 		MaxBodyBytes:     int64(cfg.MaxBodyBytes),
 		MaxMessageBytes:  cfg.MaxMessageBytes,
 		MaxMetadataBytes: cfg.MaxMetadataBytes,
 		MaxBulkEvents:    cfg.MaxBulkEvents,
-	}).Routes(mux)
+	}).Routes(api)
 	if store.reader != nil {
-		logs.NewReadHandler(store.reader).Routes(mux)
+		logs.NewReadHandler(store.reader).Routes(api)
 	} else {
 		slog.Info("GET /api/v1/logs is off: reading events back needs STORAGE=postgres")
 	}
