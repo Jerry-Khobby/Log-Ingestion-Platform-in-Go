@@ -126,6 +126,29 @@ docker compose up -d
 
 ## API
 
+### API keys
+
+API keys are off by default. To require them, set `API_KEYS` to `name:key` pairs:
+
+```bash
+API_KEYS="payment-service:3f9c1e7a5b2d48c0a1e6,dashboard:8b2e4f6a1c3d5e7f9a0b"
+```
+
+Then every `/api/v1/...` request needs the key in a header. `/health`, `/ready` and `/metrics` stay open for health checks and Prometheus.
+
+```bash
+curl -H "X-API-Key: 3f9c1e7a5b2d48c0a1e6" "http://localhost:8080/api/v1/logs?limit=5"
+```
+
+| Status | When |
+| --- | --- |
+| `401 unauthorized` | The header is missing or the key is wrong |
+| `429 rate_limited` | The key sent more than `RATE_LIMIT_RPS` requests per second on average (default 100), after an allowance of `RATE_LIMIT_BURST` at once (default 200). Has `Retry-After` |
+
+Each key has its own limit, and a bulk request counts as one request. Keys are compared in constant time, so response times don't reveal anything about them. The access log records the key's name as `client`, never the key itself.
+
+The producer sends a key with `-api-key` or the `API_KEY` environment variable.
+
 ### Send a log event
 
 ```bash
@@ -393,6 +416,9 @@ Settings come from environment variables:
 | `MAX_MESSAGE_BYTES` | `8192` | Longest `message`, in bytes |
 | `MAX_METADATA_BYTES` | `16384` | Largest `metadata`, in bytes of JSON |
 | `MAX_BULK_EVENTS` | `1000` | Most events in one bulk request (1–10000) |
+| `API_KEYS` | none (auth off) | `name:key` pairs separated by commas. Keys must be at least 16 characters |
+| `RATE_LIMIT_RPS` | `100` | Requests per second allowed per API key, on average |
+| `RATE_LIMIT_BURST` | `200` | Requests a key can send at once before the limit applies |
 | `SHUTDOWN_DELAY` | `0s` | How long to keep answering with `/ready` at `503` before shutting down. If you set it, raise `stop_grace_period` in `docker-compose.yml` by the same amount |
 
 When running with `go run`, the database is at `localhost`:
