@@ -45,6 +45,10 @@ services:
       BATCH_SIZE: "500"
       FLUSH_INTERVAL: "5s"
       DATA_DIR: /data
+      # Require an X-API-Key header on /api/v1 (keys at least 16 characters):
+      # API_KEYS: "payment-service:change-me-0123456789,dashboard:change-me-too-0123456789"
+      # RATE_LIMIT_RPS: "100"   # per key
+      # RATE_LIMIT_BURST: "200"
     volumes:
       - ./data:/data # the JSONL files appear in ./data on your machine
     depends_on:
