@@ -1,0 +1,667 @@
+openapi: 3.1.0
+
+info:
+  title: Log Ingestion API
+  version: 0.7.0
+  summary: Accepts structured log events over HTTP and stores them in PostgreSQL in batches.
+  description: |
+    Events are validated, then queued in memory and written to the database in
+    batches. A `202 Accepted` response means the event is queued, not yet saved:
+    it can normally be read back within `FLUSH_INTERVAL` (5 seconds by default).
+
+    **Request IDs.** Every response has an `X-Request-ID` header, and every
+    error body repeats it as `request_id`. Send your own `X-Request-ID` (up to
+    128 visible ASCII characters) to trace a request from your side.
+
+    **API keys.** When the server has `API_KEYS` set, every `/api/v1` request
+    needs an `X-API-Key` header, and each key is rate limited. Without
+    `API_KEYS`, no key is needed. `/health`, `/ready` and `/metrics` never
+    need one.
+  license:
+    name: MIT
+    identifier: MIT
+
+servers:
+  - url: http://localhost:8080
+    description: Local development (docker compose up)
+
+tags:
+  - name: Ingest
+    description: Send log events.
+  - name: Query
+    description: Read stored events back. Needs `STORAGE=postgres`.
+  - name: Operations
+    description: Health, readiness, metrics and failed batches.
+
+security:
+  - apiKey: []
+
+paths:
+  /api/v1/logs:
+    post:
+      tags: [Ingest]
+      operationId: createLog
+      summary: Send one log event
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NewLogEvent"
+            example:
+              service_name: payment-service
+              severity: ERROR
+              message: Payment processing failed
+              event_timestamp: "2026-12-10T10:30:00Z"
+              metadata: { transaction_id: TXN001, amount: 250, currency: GHS }
+      responses:
+        "202":
+          description: Accepted and queued for saving.
+          headers:
+            X-Request-ID: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Accepted"
+        "400": { $ref: "#/components/responses/InvalidJson" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+    get:
+      tags: [Query]
+      operationId: listLogs
+      summary: List stored events, newest first
+      description: |
+        Results are sorted by `event_timestamp`, then `id`, both descending.
+
+        Page through results with `next_cursor`: pass it back as `cursor` with
+        the same filters and `limit`, and stop when it is `null`. Every page
+        then takes the same time, however deep you go.
+
+        Page numbers (`page`) also work, and their responses include `total`,
+        but each page is slower the deeper it is. A request can't combine
+        `page` and `cursor`. Unknown parameters are rejected, so a typo can't
+        silently return every event.
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - name: service_name
+          in: query
+          description: Exact service name. Compared after trimming and lower-casing, like stored names.
+          schema: { type: string, maxLength: 100 }
+        - name: severity
+          in: query
+          description: Case doesn't matter.
+          schema: { $ref: "#/components/schemas/Severity" }
+        - name: start_time
+          in: query
+          description: Only events at or after this time.
+          schema: { type: string, format: date-time }
+        - name: end_time
+          in: query
+          description: Only events before this time. When both are given, `start_time` must be earlier and at most 31 days before.
+          schema: { type: string, format: date-time }
+        - name: limit
+          in: query
+          description: Events per page.
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          description: The `next_cursor` from the previous page.
+          schema: { type: string }
+        - name: page
+          in: query
+          description: Page number. Can't be combined with `cursor`.
+          schema: { type: integer, minimum: 1, maximum: 2147483647, default: 1 }
+      responses:
+        "200":
+          description: One page of events.
+          headers:
+            X-Request-ID: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LogList"
+              examples:
+                firstPage:
+                  summary: First page (page numbers and total)
+                  value:
+                    data:
+                      - id: 01a29f5c-2836-7980-97b0-7e3fc3a5e2b7
+                        service_name: payment-service
+                        severity: ERROR
+                        message: Payment processing failed
+                        metadata: { transaction_id: TXN001 }
+                        event_timestamp: "2026-12-10T10:30:00Z"
+                        ingested_at: "2026-12-10T10:30:01.5Z"
+                    pagination: { page: 1, limit: 50, total: 5230, next_cursor: MjAyNi0xMi0xMFQxMDozMDowMFosMDFhMjlmNWM }
+                byCursor:
+                  summary: A later page fetched by cursor (no total)
+                  value:
+                    data: []
+                    pagination: { limit: 50, next_cursor: null }
+        "400":
+          description: A query parameter is unknown or invalid (`invalid_query`). `details` lists each one.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+              example:
+                error:
+                  code: invalid_query
+                  message: request has invalid query parameters
+                  request_id: 0193b0f2-7c1e-4a55-9d1a-2f6f1c3e8b10
+                  details:
+                    - { field: sevrity, issue: is not a known parameter }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /api/v1/logs/bulk:
+    post:
+      tags: [Ingest]
+      operationId: createLogs
+      summary: Send up to 1,000 events in one request
+      description: |
+        Each event is checked on its own, so one bad event doesn't reject the
+        others. Every event is checked before any is queued, then the valid
+        ones are queued in order. If the queue fills up partway, every
+        remaining valid event gets `queue_full`, so a client can resend exactly
+        those.
+
+        The status code depends on the results:
+
+        | Status | When |
+        | --- | --- |
+        | `202` | At least one event was accepted. |
+        | `422` | Every event is invalid. |
+        | `503` | Nothing was accepted because the queue is full or the server is shutting down. |
+
+        `Retry-After` is set whenever an event got `queue_full` or
+        `shutting_down`, including on a `202`. A bulk request counts as one
+        request toward the rate limit.
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BulkRequest"
+            example:
+              events:
+                - { service_name: payment-service, severity: INFO, message: Payment started, event_timestamp: "2026-12-10T10:30:00Z" }
+                - { service_name: payment-service, severity: INFO, message: Payment processed, event_timestamp: "2026-12-10T10:30:01Z" }
+      responses:
+        "202":
+          description: At least one event was accepted. Check each result.
+          headers:
+            X-Request-ID: { $ref: "#/components/headers/RequestId" }
+            Retry-After:
+              description: Present when some events got `queue_full` or `shutting_down`.
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BulkResponse" }
+              examples:
+                invalidEvent:
+                  summary: One event broke a rule
+                  value:
+                    status: partial
+                    accepted: 1
+                    rejected: 1
+                    results:
+                      - { index: 0, status: accepted, event_id: 01a29f5c-2836-7980-97b0-7e3fc3a5e2b7 }
+                      - index: 1
+                        status: rejected
+                        error:
+                          code: validation_failed
+                          message: event has invalid fields
+                          details: [{ field: message, issue: is required }]
+                queueFilledUp:
+                  summary: The queue filled up partway (resend from index 1)
+                  value:
+                    status: partial
+                    accepted: 1
+                    rejected: 1
+                    results:
+                      - { index: 0, status: accepted, event_id: 01a29f5c-2836-7980-97b0-7e3fc3a5e2b7 }
+                      - index: 1
+                        status: rejected
+                        error: { code: queue_full, message: "the server is busy, try again shortly" }
+        "400":
+          description: |
+            The request as a whole is wrong: the body isn't JSON or has unknown
+            top-level fields (`invalid_json`), or `events` is missing or empty
+            (`invalid_request`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "413":
+          description: The body is larger than `MAX_BODY_BYTES`, or holds more than `MAX_BULK_EVENTS` events (`payload_too_large`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
+        "422":
+          description: Every event is invalid. Each result says why.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BulkResponse" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503":
+          description: Nothing was accepted because the queue is full or the server is shutting down.
+          headers:
+            Retry-After: { $ref: "#/components/headers/RetryAfter" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BulkResponse" }
+
+  /api/v1/logs/{id}:
+    get:
+      tags: [Query]
+      operationId: getLog
+      summary: Get one stored event
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - name: id
+          in: path
+          required: true
+          description: The `event_id` returned when the event was sent.
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The event.
+          headers:
+            X-Request-ID: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LogEvent" }
+        "400":
+          description: The ID is not a UUID (`invalid_id`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404":
+          description: No stored event has this ID (`not_found`). An event that was just accepted may not be saved yet.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/InternalError" }
+
+  /api/v1/failed-batches:
+    get:
+      tags: [Operations]
+      operationId: listFailedBatches
+      summary: List recent batches that couldn't be saved
+      description: |
+        Newest first, up to `FAILED_BATCH_CAPACITY` (100 by default). The list
+        is kept in memory, so it is empty after a restart. `total` counts every
+        failed batch since the server started.
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+      responses:
+        "200":
+          description: The recent failed batches.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FailedBatchList" }
+              example:
+                data:
+                  - { failed_at: "2026-12-14T09:12:44Z", event_count: 500, error: storage is unavailable, in_file: true }
+                total: 1
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /health:
+    get:
+      tags: [Operations]
+      operationId: health
+      summary: Liveness check
+      description: Answers `ok` whenever the process can handle a request. It checks nothing else, so a restart only happens when the process is truly stuck.
+      security: []
+      responses:
+        "200":
+          description: The process is running.
+          content:
+            text/plain:
+              schema: { type: string, const: "ok\n" }
+
+  /ready:
+    get:
+      tags: [Operations]
+      operationId: ready
+      summary: Readiness check
+      description: |
+        Says whether the server should get traffic. It fails while the server
+        is shutting down, or when PostgreSQL can't be reached. The database
+        ping is cached for 2 seconds, so frequent checks don't load the
+        database. `database` is left out when `STORAGE=file`.
+      security: []
+      responses:
+        "200":
+          description: Ready for traffic.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Readiness" }
+              example: { status: ready, checks: { database: ok, shutting_down: false, queue_utilisation: 0.02 } }
+        "503":
+          description: Not ready. `checks` says why.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Readiness" }
+              example: { status: not_ready, checks: { database: unreachable, shutting_down: false, queue_utilisation: 0.85 } }
+
+  /metrics:
+    get:
+      tags: [Operations]
+      operationId: metrics
+      summary: Prometheus metrics
+      description: Metrics in the Prometheus text format, such as `logs_accepted_total`, `queue_length` and `batch_flush_duration_seconds`.
+      security: []
+      responses:
+        "200":
+          description: The current metrics.
+          content:
+            text/plain:
+              schema: { type: string }
+
+components:
+  securitySchemes:
+    apiKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: Needed only when the server has `API_KEYS` set. Each key has its own rate limit.
+
+  parameters:
+    RequestId:
+      name: X-Request-ID
+      in: header
+      required: false
+      description: Your own ID for this request. Kept if it is 1–128 visible ASCII characters; otherwise the server makes one.
+      schema: { type: string, maxLength: 128, pattern: "^[!-~]+$" }
+
+  headers:
+    RequestId:
+      description: The request's ID, also in error bodies and the server log.
+      schema: { type: string }
+    RetryAfter:
+      description: Seconds to wait before trying again.
+      schema: { type: integer, minimum: 1 }
+
+  schemas:
+    Severity:
+      type: string
+      enum: [DEBUG, INFO, WARNING, ERROR, FATAL]
+
+    NewLogEvent:
+      type: object
+      description: |
+        An event to send. Unknown fields are rejected, so a typo such as
+        `servce_name` is caught. Text fields, including keys and values inside
+        `metadata`, must not contain the NUL character (`\u0000`).
+      required: [service_name, severity, message, event_timestamp]
+      additionalProperties: false
+      properties:
+        service_name:
+          type: string
+          maxLength: 100
+          description: Trimmed and lower-cased before it is stored.
+          examples: [payment-service]
+        severity:
+          $ref: "#/components/schemas/Severity"
+          description: Case doesn't matter; stored in upper case.
+        message:
+          type: string
+          minLength: 1
+          description: At most `MAX_MESSAGE_BYTES` bytes (8 KiB by default).
+        event_timestamp:
+          type: string
+          format: date-time
+          description: When the event happened, in RFC 3339. Stored in UTC.
+        metadata:
+          type: object
+          description: Any JSON object, at most `MAX_METADATA_BYTES` as JSON (16 KiB by default).
+          additionalProperties: true
+
+    LogEvent:
+      type: object
+      description: A stored event.
+      required: [id, service_name, severity, message, event_timestamp, ingested_at]
+      properties:
+        id: { type: string, format: uuid }
+        service_name: { type: string }
+        severity: { $ref: "#/components/schemas/Severity" }
+        message: { type: string }
+        metadata: { type: object, additionalProperties: true }
+        event_timestamp: { type: string, format: date-time }
+        ingested_at:
+          type: string
+          format: date-time
+          description: When the server accepted the event.
+
+    Accepted:
+      type: object
+      required: [status, message, event_id]
+      properties:
+        status: { type: string, const: accepted }
+        message: { type: string, examples: [Log event accepted for processing] }
+        event_id: { type: string, format: uuid }
+
+    LogList:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          items: { $ref: "#/components/schemas/LogEvent" }
+        pagination:
+          type: object
+          required: [limit, next_cursor]
+          properties:
+            page:
+              type: integer
+              description: Only when paging by number.
+            limit: { type: integer }
+            total:
+              type: integer
+              description: Every match. Only when paging by number, because counting is the slow part.
+            next_cursor:
+              type: [string, "null"]
+              description: Pass as `cursor` to get the next page. `null` on the last page.
+
+    BulkRequest:
+      type: object
+      required: [events]
+      additionalProperties: false
+      properties:
+        events:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          description: At most `MAX_BULK_EVENTS` events (1,000 by default), within the `MAX_BODY_BYTES` body limit.
+          items: { $ref: "#/components/schemas/NewLogEvent" }
+
+    BulkResponse:
+      type: object
+      required: [status, accepted, rejected, results]
+      properties:
+        status:
+          type: string
+          enum: [accepted, partial, rejected]
+        accepted: { type: integer }
+        rejected: { type: integer }
+        results:
+          type: array
+          description: One result per event, in the order sent.
+          items: { $ref: "#/components/schemas/BulkResult" }
+
+    BulkResult:
+      type: object
+      required: [index, status]
+      properties:
+        index:
+          type: integer
+          description: The event's position in `events`, from 0.
+        status:
+          type: string
+          enum: [accepted, rejected]
+        event_id:
+          type: string
+          format: uuid
+          description: Only when accepted.
+        error:
+          type: object
+          description: Only when rejected.
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum: [invalid_json, validation_failed, queue_full, shutting_down, internal_error]
+            message: { type: string }
+            details:
+              type: array
+              items: { $ref: "#/components/schemas/FieldError" }
+
+    FailedBatchList:
+      type: object
+      required: [data, total]
+      properties:
+        data:
+          type: array
+          items:
+            type: object
+            required: [failed_at, event_count, error, in_file]
+            properties:
+              failed_at: { type: string, format: date-time }
+              event_count: { type: integer }
+              error:
+                type: string
+                description: Why the batch failed. Connection details are hidden; the server log has the full error.
+              in_file:
+                type: boolean
+                description: true if the events are in `DATA_DIR/failed` and can be replayed; false means they were lost.
+        total: { type: integer }
+
+    Readiness:
+      type: object
+      required: [status, checks]
+      properties:
+        status:
+          type: string
+          enum: [ready, not_ready]
+        checks:
+          type: object
+          required: [shutting_down, queue_utilisation]
+          properties:
+            database:
+              type: string
+              enum: [ok, unreachable]
+            shutting_down: { type: boolean }
+            queue_utilisation:
+              type: number
+              minimum: 0
+              maximum: 1
+              description: Share of the queue in use, rounded to two decimals.
+
+    FieldError:
+      type: object
+      required: [field, issue]
+      properties:
+        field: { type: string, examples: [severity] }
+        issue: { type: string, examples: ["must be one of DEBUG, INFO, WARNING, ERROR, FATAL"] }
+
+    Error:
+      type: object
+      description: The envelope every error uses.
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: Stable and safe to switch on.
+              enum:
+                - invalid_json
+                - invalid_request
+                - invalid_query
+                - invalid_id
+                - unauthorized
+                - not_found
+                - payload_too_large
+                - unsupported_media_type
+                - validation_failed
+                - rate_limited
+                - internal_error
+                - queue_full
+                - shutting_down
+            message:
+              type: string
+              description: For people. May change.
+            request_id: { type: string }
+            details:
+              type: array
+              items: { $ref: "#/components/schemas/FieldError" }
+      example:
+        error:
+          code: validation_failed
+          message: request has invalid fields
+          request_id: 0193b0f2-7c1e-4a55-9d1a-2f6f1c3e8b10
+          details:
+            - { field: severity, issue: "must be one of DEBUG, INFO, WARNING, ERROR, FATAL" }
+
+  responses:
+    InvalidJson:
+      description: The body is not valid JSON, or has unknown fields (`invalid_json`).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: API keys are on, and the `X-API-Key` header is missing or wrong (`unauthorized`).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    PayloadTooLarge:
+      description: The body is larger than `MAX_BODY_BYTES`, 1 MiB by default (`payload_too_large`).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    UnsupportedMediaType:
+      description: "`Content-Type` is not `application/json` (`unsupported_media_type`). A charset parameter is fine."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    ValidationFailed:
+      description: The JSON breaks a rule (`validation_failed`). `details` lists every problem.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    RateLimited:
+      description: This API key has sent more than `RATE_LIMIT_RPS` requests per second (`rate_limited`).
+      headers:
+        Retry-After: { $ref: "#/components/headers/RetryAfter" }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unavailable:
+      description: The queue is full (`queue_full`) or the server is shutting down (`shutting_down`). Try again after `Retry-After`.
+      headers:
+        Retry-After: { $ref: "#/components/headers/RetryAfter" }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    InternalError:
+      description: Something went wrong on the server (`internal_error`). The server log has details under the same request ID.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
