@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -14,18 +15,34 @@ import (
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/logs"
 )
 
-// InsertStrategy is how a batch gets into the logs table. Both are safe to
-// retry: an event whose ID is already stored is skipped, not duplicated.
+// InsertStrategy is how a batch gets into the logs table. The build plan
+// names them A to D; docs/benchmarks.md compares them.
 type InsertStrategy string
 
 const (
-	// StrategyCopy copies the batch into a temporary table with COPY, then
-	// inserts from there. Close to raw COPY speed. The default.
-	StrategyCopy InsertStrategy = "copy"
+	// StrategyRow (A) inserts one row per statement. The slow baseline that
+	// batching is measured against.
+	StrategyRow InsertStrategy = "row"
 
-	// StrategyUnnest sends the batch as seven arrays in one INSERT statement.
+	// StrategyUnnest (B) sends the batch as seven arrays in one INSERT statement.
 	StrategyUnnest InsertStrategy = "unnest"
+
+	// StrategyCopyDirect (C) copies the batch straight into logs. The fastest,
+	// but NOT safe to retry: one already-stored ID fails the whole batch.
+	StrategyCopyDirect InsertStrategy = "copy-direct"
+
+	// StrategyCopy (D) copies the batch into a temporary table with COPY,
+	// then inserts from there. Close to raw COPY speed and safe to retry.
+	// The default.
+	StrategyCopy InsertStrategy = "copy"
 )
+
+// Strategies lists every strategy, in the plan's order.
+var Strategies = []InsertStrategy{StrategyRow, StrategyUnnest, StrategyCopyDirect, StrategyCopy}
+
+// RetrySafe reports whether writing the same batch twice is harmless: an
+// event whose ID is already stored is skipped, not duplicated or rejected.
+func (s InsertStrategy) RetrySafe() bool { return s != StrategyCopyDirect }
 
 // columns is the order every strategy writes in.
 var columns = []string{"id", "service_name", "severity", "message", "metadata", "event_timestamp", "ingested_at"}
@@ -39,7 +56,7 @@ type PostgresWriter struct {
 // NewPostgresWriter connects to the database and checks it can be reached.
 // maxConns caps the pool; give it at least one connection per worker.
 func NewPostgresWriter(ctx context.Context, url string, maxConns int, strategy InsertStrategy) (*PostgresWriter, error) {
-	if strategy != StrategyCopy && strategy != StrategyUnnest {
+	if !slices.Contains(Strategies, strategy) {
 		return nil, fmt.Errorf("unknown insert strategy %q", strategy)
 	}
 
@@ -84,10 +101,58 @@ func (p *PostgresWriter) WriteBatch(ctx context.Context, batch []logs.LogEvent) 
 	if len(batch) == 0 {
 		return nil
 	}
-	if p.strategy == StrategyUnnest {
+	switch p.strategy {
+	case StrategyRow:
+		return p.writeRows(ctx, batch)
+	case StrategyUnnest:
 		return p.writeUnnest(ctx, batch)
+	case StrategyCopyDirect:
+		return p.writeCopyDirect(ctx, batch)
+	default:
+		return p.writeCopy(ctx, batch)
 	}
-	return p.writeCopy(ctx, batch)
+}
+
+// writeRows sends one INSERT per event: a round trip to the database each.
+func (p *PostgresWriter) writeRows(ctx context.Context, batch []logs.LogEvent) error {
+	tx, err := p.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("beginning transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	for _, e := range batch {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO logs (id, service_name, severity, message, metadata, event_timestamp, ingested_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7)
+			ON CONFLICT (id) DO NOTHING`,
+			e.ID, e.ServiceName, string(e.Severity), e.Message,
+			metadataOrEmpty(e.Metadata), e.EventTimestamp, e.IngestedAt); err != nil {
+			return fmt.Errorf("inserting event %s: %w", e.ID, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("committing batch: %w", err)
+	}
+	return nil
+}
+
+// writeCopyDirect copies the batch straight into logs. COPY is all or
+// nothing, so it needs no transaction of its own.
+func (p *PostgresWriter) writeCopyDirect(ctx context.Context, batch []logs.LogEvent) error {
+	if _, err := p.pool.CopyFrom(ctx, pgx.Identifier{"logs"}, columns, copyRows(batch)); err != nil {
+		return fmt.Errorf("copying batch: %w", err)
+	}
+	return nil
+}
+
+// copyRows feeds a batch to COPY in the order of columns.
+func copyRows(batch []logs.LogEvent) pgx.CopyFromSource {
+	return pgx.CopyFromSlice(len(batch), func(i int) ([]any, error) {
+		e := batch[i]
+		return []any{e.ID, e.ServiceName, string(e.Severity), e.Message,
+			metadataOrEmpty(e.Metadata), e.EventTimestamp, e.IngestedAt}, nil
+	})
 }
 
 func (p *PostgresWriter) writeCopy(ctx context.Context, batch []logs.LogEvent) error {
@@ -107,12 +172,7 @@ func (p *PostgresWriter) writeCopy(ctx context.Context, batch []logs.LogEvent) e
 		return fmt.Errorf("creating staging table: %w", err)
 	}
 
-	_, err = tx.CopyFrom(ctx, pgx.Identifier{"logs_stage"}, columns,
-		pgx.CopyFromSlice(len(batch), func(i int) ([]any, error) {
-			e := batch[i]
-			return []any{e.ID, e.ServiceName, string(e.Severity), e.Message,
-				metadataOrEmpty(e.Metadata), e.EventTimestamp, e.IngestedAt}, nil
-		}))
+	_, err = tx.CopyFrom(ctx, pgx.Identifier{"logs_stage"}, columns, copyRows(batch))
 	if err != nil {
 		return fmt.Errorf("copying batch: %w", err)
 	}

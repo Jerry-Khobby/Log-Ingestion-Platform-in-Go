@@ -169,6 +169,11 @@ func openStorage(cfg config.Config) (store, error) {
 			return store{}, err
 		}
 		slog.Info("saving to postgres", "insert_strategy", cfg.InsertStrategy, "max_connections", cfg.DBMaxConnections)
+		if !storage.InsertStrategy(cfg.InsertStrategy).RetrySafe() {
+			slog.Warn("this insert strategy is not safe to retry: if a write is retried after it was saved, "+
+				"the whole batch is rejected and its events become dead letters; use it only for benchmarks",
+				"insert_strategy", cfg.InsertStrategy)
+		}
 		return store{
 			sinks:  pipeline.Sinks{Writer: w, DeadLetters: w, Failed: failed},
 			reader: w.Reader(),

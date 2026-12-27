@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,7 +50,7 @@ type Config struct {
 	Storage          string
 	DatabaseURL      string
 	DBMaxConnections int
-	InsertStrategy   string // "copy" or "unnest"
+	InsertStrategy   string // "copy" (the default), "unnest", "row" or "copy-direct"
 }
 
 // Load reads settings from environment variables, using defaults when unset.
@@ -169,8 +170,8 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("DB_MAX_CONNECTIONS (%d) must be at least WORKER_COUNT (%d)",
 				cfg.DBMaxConnections, cfg.WorkerCount)
 		}
-		if cfg.InsertStrategy != "copy" && cfg.InsertStrategy != "unnest" {
-			return Config{}, fmt.Errorf("INSERT_STRATEGY must be copy or unnest, got %q", cfg.InsertStrategy)
+		if !slices.Contains([]string{"copy", "unnest", "row", "copy-direct"}, cfg.InsertStrategy) {
+			return Config{}, fmt.Errorf("INSERT_STRATEGY must be copy, unnest, row or copy-direct, got %q", cfg.InsertStrategy)
 		}
 	default:
 		return Config{}, fmt.Errorf("STORAGE must be file or postgres, got %q", cfg.Storage)
