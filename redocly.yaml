@@ -1,0 +1,10 @@
+# Settings for linting docs/openapi.yaml with Redocly CLI:
+#   npx @redocly/cli lint docs/openapi.yaml
+extends:
+  - recommended
+
+rules:
+  # The spec describes the local docker compose setup, so the server is localhost.
+  no-server-example.com: off
+  # /health, /ready and /metrics take no input, so they have no 4xx responses.
+  operation-4xx-response: off
