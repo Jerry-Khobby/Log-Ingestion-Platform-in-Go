@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Jerry-Khobby/Log-Ingestion-Platform-in-Go/internal/logs"
 )
@@ -23,7 +25,7 @@ import (
 //
 // Each test works in its own schema, which it deletes afterwards, so the
 // real tables are never touched.
-func newTestWriter(t *testing.T, strategy InsertStrategy) (*PostgresWriter, *pgx.Conn) {
+func newTestWriter(t testing.TB, strategy InsertStrategy) (*PostgresWriter, *pgx.Conn) {
 	t.Helper()
 	url := os.Getenv("TEST_DATABASE_URL")
 	if url == "" {
@@ -100,7 +102,7 @@ func testEvent(t *testing.T, msg string) logs.LogEvent {
 	}
 }
 
-func count(t *testing.T, conn *pgx.Conn) int {
+func count(t testing.TB, conn *pgx.Conn) int {
 	t.Helper()
 	var n int
 	if err := conn.QueryRow(context.Background(), "SELECT count(*) FROM logs").Scan(&n); err != nil {
@@ -109,9 +111,24 @@ func count(t *testing.T, conn *pgx.Conn) int {
 	return n
 }
 
-// forEachStrategy runs a test against both insert strategies.
+// forEachStrategy runs a test against every insert strategy.
 func forEachStrategy(t *testing.T, test func(t *testing.T, w *PostgresWriter, conn *pgx.Conn)) {
-	for _, s := range []InsertStrategy{StrategyCopy, StrategyUnnest} {
+	runStrategies(t, Strategies, test)
+}
+
+// forEachRetrySafeStrategy skips copy-direct, which rejects a repeated batch.
+func forEachRetrySafeStrategy(t *testing.T, test func(t *testing.T, w *PostgresWriter, conn *pgx.Conn)) {
+	var safe []InsertStrategy
+	for _, s := range Strategies {
+		if s.RetrySafe() {
+			safe = append(safe, s)
+		}
+	}
+	runStrategies(t, safe, test)
+}
+
+func runStrategies(t *testing.T, strategies []InsertStrategy, test func(t *testing.T, w *PostgresWriter, conn *pgx.Conn)) {
+	for _, s := range strategies {
 		t.Run(string(s), func(t *testing.T) {
 			w, conn := newTestWriter(t, s)
 			test(t, w, conn)
@@ -163,7 +180,7 @@ func TestPostgresWriteBatchStoresEveryField(t *testing.T) {
 
 // Saving a batch again, for example after a retry, adds no rows.
 func TestPostgresRewriteIsIdempotent(t *testing.T) {
-	forEachStrategy(t, func(t *testing.T, w *PostgresWriter, conn *pgx.Conn) {
+	forEachRetrySafeStrategy(t, func(t *testing.T, w *PostgresWriter, conn *pgx.Conn) {
 		ctx := context.Background()
 		batch := []logs.LogEvent{testEvent(t, "a"), testEvent(t, "b"), testEvent(t, "c")}
 
@@ -201,6 +218,26 @@ func TestPostgresBadEventWritesNothing(t *testing.T) {
 			t.Fatalf("rows = %d, want 0", n)
 		}
 	})
+}
+
+// copy-direct is fast because it skips the duplicate check, so a repeated
+// batch fails whole. This is why it isn't the default.
+func TestPostgresCopyDirectRejectsRewrite(t *testing.T) {
+	w, conn := newTestWriter(t, StrategyCopyDirect)
+	ctx := context.Background()
+	batch := []logs.LogEvent{testEvent(t, "a"), testEvent(t, "b")}
+	if err := w.WriteBatch(ctx, batch); err != nil {
+		t.Fatal(err)
+	}
+
+	err := w.WriteBatch(ctx, []logs.LogEvent{testEvent(t, "new"), batch[0]})
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+		t.Fatalf("err = %v, want unique_violation (23505)", err)
+	}
+	if n := count(t, conn); n != 2 {
+		t.Fatalf("rows = %d, want 2: the new event must not be saved either", n)
+	}
 }
 
 func TestPostgresLargeBatch(t *testing.T) {
