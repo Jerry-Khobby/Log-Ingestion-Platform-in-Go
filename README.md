@@ -126,6 +126,12 @@ docker compose up -d
 
 ## API
 
+The full API is described in [docs/openapi.yaml](docs/openapi.yaml) (OpenAPI 3.1): every endpoint, parameter, response and error code. To browse it, paste the file into [editor.swagger.io](https://editor.swagger.io), or build a page you can open in a browser:
+
+```bash
+npx @redocly/cli build-docs docs/openapi.yaml -o api-docs.html
+```
+
 ### API keys
 
 API keys are off by default. To require them, set `API_KEYS` to `name:key` pairs:
