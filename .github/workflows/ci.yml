@@ -70,6 +70,15 @@ jobs:
         with:
           version: v2.16.0
 
+  api-spec:
+    name: API spec
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Lint docs/openapi.yaml
+        run: npx --yes @redocly/cli@2.99.0 lint docs/openapi.yaml
+
   docker:
     name: Docker image
     runs-on: ubuntu-latest
