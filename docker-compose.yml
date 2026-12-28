@@ -39,7 +39,7 @@ services:
       # Inside Docker the database host is the service name, not localhost.
       DATABASE_URL: postgres://logs:logs@postgres:5432/logs?sslmode=disable
       DB_MAX_CONNECTIONS: "10"
-      INSERT_STRATEGY: copy # or "unnest"
+      INSERT_STRATEGY: copy # or "unnest"; "row" and "copy-direct" are for benchmarks
       QUEUE_CAPACITY: "10000"
       WORKER_COUNT: "4"
       BATCH_SIZE: "500"

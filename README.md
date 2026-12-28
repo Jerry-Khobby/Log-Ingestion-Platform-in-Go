@@ -406,7 +406,7 @@ Settings come from environment variables:
 | `STORAGE` | `file` | Where batches are saved: `file` or `postgres` (Docker Compose uses `postgres`) |
 | `DATABASE_URL` | none | PostgreSQL connection string, required when `STORAGE=postgres` |
 | `DB_MAX_CONNECTIONS` | `10` | Size of the connection pool; at least `WORKER_COUNT` |
-| `INSERT_STRATEGY` | `copy` | `copy` (COPY into a staging table, then insert) or `unnest` (one `INSERT` from arrays) |
+| `INSERT_STRATEGY` | `copy` | `copy` (COPY into a staging table, then insert), `unnest` (one `INSERT` from arrays), `row` (one `INSERT` per event, the slow baseline) or `copy-direct` (COPY straight into the table: fastest, but not safe to retry, so only for benchmarks). See [docs/benchmarks.md](docs/benchmarks.md) |
 | `DATA_DIR` | `data` | Folder for the daily JSONL files when `STORAGE=file` |
 | `QUEUE_CAPACITY` | `10000` | Maximum events waiting in the channel |
 | `ENQUEUE_TIMEOUT` | `250ms` | How long a request waits for queue space before getting `503` |
