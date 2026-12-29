@@ -95,6 +95,17 @@ services:
     depends_on:
       - prometheus
 
+  # Load tests. Not started by `docker compose up`; run one scenario with:
+  #   docker compose --profile loadtest run --rm k6 run /scripts/constant_rate.js
+  k6:
+    image: grafana/k6:2.4.0
+    profiles: ["loadtest"]
+    environment:
+      BASE_URL: http://app:8080
+    volumes:
+      - ./loadtest/k6:/scripts:ro
+    # No depends_on: starting a test must never restart the app being measured.
+
 volumes:
   pgdata:
   promdata:
