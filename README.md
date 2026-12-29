@@ -43,9 +43,11 @@ log-ingestion/
 ├── cmd/
 │   ├── server/            # entry point: wires everything together
 │   ├── replay/            # loads failed-batch files back into Postgres
-│   └── producer/          # sends fake events for testing
+│   ├── producer/          # sends fake events for testing
+│   └── loadgen/           # load generator with latency and data-loss checks
 ├── internal/
 │   ├── config/            # reads settings from environment variables
+│   ├── fakelogs/          # realistic fake events for load tests and benchmarks
 │   ├── health/            # readiness check
 │   ├── logging/           # structured JSON or text logger
 │   ├── metrics/           # Prometheus metrics
@@ -56,6 +58,7 @@ log-ingestion/
 ├── deployments/
 │   ├── prometheus/        # scrape config
 │   └── grafana/           # data source and dashboard, loaded on startup
+├── loadtest/k6/           # k6 load test scenarios
 ├── migrations/            # numbered SQL migrations (up and down)
 ├── Dockerfile
 └── docker-compose.yml
@@ -462,6 +465,45 @@ The Postgres tests are skipped unless `TEST_DATABASE_URL` is set. With the Compo
 ```bash
 TEST_DATABASE_URL="postgres://logs:logs@localhost:5432/logs?sslmode=disable" go test ./internal/storage
 ```
+
+## Load testing
+
+Both tools use an **open workload**: requests are sent on a fixed schedule whether or not the server keeps up, and latency is measured from when each request was due. A closed loop (send, wait, send again) slows down with the server and hides how long requests really wait.
+
+After every run, both check the server's `/metrics` counters: every event the server accepted must be saved (or kept in a failed-batch file), and none may be lost. Benchmark results are in [docs/benchmarks.md](docs/benchmarks.md).
+
+### Load generator
+
+```bash
+# 200 single-event requests per second for 60 s; the first 10 s aren't measured
+go run ./cmd/loadgen -rate 200 -duration 60s -warmup 10s
+
+# 20 bulk requests per second, 100 events each; also count new rows in Postgres
+go run ./cmd/loadgen -rate 20 -bulk 100 -duration 60s -warmup 10s \
+  -database-url "postgres://logs:logs@localhost:5432/logs?sslmode=disable"
+```
+
+It prints status codes, latency percentiles (p50 to p99.9) and the verification result, and exits with an error if any accepted event went missing. `-json results.json` also saves the numbers. Run `go run ./cmd/loadgen -h` for every flag.
+
+### k6 scenarios
+
+k6 runs in Docker next to the app; it isn't started by `docker compose up`. Settings are passed with `-e`:
+
+| Script | What it does | Settings (defaults) |
+|---|---|---|
+| `constant_rate.js` | Fixed rate with a warm-up; fails if p95 > 200 ms, p99 > 500 ms or over 1% errors | `RATE` (200/s), `WARMUP` (30s), `DURATION` (60s) |
+| `ramp.js` | Raises the rate step by step and stops once p99 passes 500 ms or 1% of requests fail; the last step that held is the maximum rate | `START` (200), `STEP` (200), `STEPS` (10), `HOLD` (30s) |
+| `smoke.js` | 10, 50, 100, then 200 virtual users sending as fast as they can, to check nothing breaks under concurrency | `STEP_DURATION` (15s) |
+| `soak.js` | One steady rate for a long time, to catch memory growth | `RATE` (200/s), `DURATION` (30m) |
+
+Every script also takes `BULK` (events per request on the bulk endpoint; 0 sends single events) and `API_KEY`.
+
+```bash
+docker compose --profile loadtest run --rm -e RATE=500 k6 run /scripts/constant_rate.js
+docker compose --profile loadtest run --rm -e RATE=50 -e BULK=100 k6 run /scripts/constant_rate.js
+```
+
+In Git Bash on Windows, set `MSYS_NO_PATHCONV=1` first, or the `/scripts/...` path is changed into a Windows path.
 
 ## Roadmap
 

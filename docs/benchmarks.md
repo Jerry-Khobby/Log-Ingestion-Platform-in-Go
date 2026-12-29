@@ -167,8 +167,9 @@ show whether it does.
 
 ## What's next
 
-- [ ] A load generator (`scripts/generate_logs.go`) and k6 scenarios with an
-      open workload model (`constant-arrival-rate`).
+- [x] A load generator (`cmd/loadgen`) and k6 scenarios (`loadtest/k6`) with
+      an open workload model (`constant-arrival-rate`). See the README's
+      "Load testing" section.
 - [ ] E1 end to end: the four strategies through the HTTP service with 4
       workers and a batch size of 500, checking that saved rows equal
       `logs_accepted_total` after every run.
