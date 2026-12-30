@@ -44,7 +44,8 @@ log-ingestion/
 │   ├── server/            # entry point: wires everything together
 │   ├── replay/            # loads failed-batch files back into Postgres
 │   ├── producer/          # sends fake events for testing
-│   └── loadgen/           # load generator with latency and data-loss checks
+│   ├── loadgen/           # load generator with latency and data-loss checks
+│   └── benchreport/       # turns load test results into a Markdown table
 ├── internal/
 │   ├── config/            # reads settings from environment variables
 │   ├── fakelogs/          # realistic fake events for load tests and benchmarks
@@ -58,7 +59,9 @@ log-ingestion/
 ├── deployments/
 │   ├── prometheus/        # scrape config
 │   └── grafana/           # data source and dashboard, loaded on startup
-├── loadtest/k6/           # k6 load test scenarios
+├── loadtest/
+│   ├── k6/                # k6 load test scenarios
+│   └── experiments/       # scripts that run the benchmark experiments
 ├── migrations/            # numbered SQL migrations (up and down)
 ├── Dockerfile
 └── docker-compose.yml
@@ -504,6 +507,17 @@ docker compose --profile loadtest run --rm -e RATE=50 -e BULK=100 k6 run /script
 ```
 
 In Git Bash on Windows, set `MSYS_NO_PATHCONV=1` first, or the `/scripts/...` path is changed into a Windows path.
+
+### Experiments
+
+The scripts in [loadtest/experiments](loadtest/experiments) run the benchmark experiments from [docs/benchmarks.md](docs/benchmarks.md) end to end. Each run starts a fresh copy of the app on port 8090 with the settings under test. It writes to a separate `logs_bench` database, which is emptied before every run, so your normal app and data aren't touched. Results are saved as JSON in `results/`, which git ignores.
+
+```bash
+bash loadtest/experiments/e1_insert_strategies.sh      # about 45 minutes
+go run ./cmd/benchreport results/e1/*-throughput-*.json  # median of each config as a Markdown table
+```
+
+Settings such as `REPEATS`, `WARMUP` and `MEASURE` can be changed through environment variables; each script lists them at the top. During a run, `loadgen` also reads the server's `/metrics` to report saved events per second, end-to-end lag, events per flush, CPU and memory for the measured part only.
 
 ## Roadmap
 
