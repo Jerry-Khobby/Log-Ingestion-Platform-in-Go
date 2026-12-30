@@ -3,9 +3,9 @@
 This report measures how fast the service can save log events, and explains why
 the numbers come out as they do. It follows section 10 of the build plan.
 
-**Status:** E1a (insert strategies, measured at the storage layer) is done.
-The end-to-end experiments (E1 through E7, with the full HTTP service under
-load) and profiling are still to come. See [What's next](#whats-next).
+**Status:** E1a (insert strategies at the storage layer) and E1 (the same
+strategies end to end, through the HTTP service) are done. E2–E7 and
+profiling are still to come. See [What's next](#whats-next).
 
 ## Environment
 
@@ -17,7 +17,8 @@ load) and profiling are still to come. See [What's next](#whats-next).
 | Docker | Docker Desktop 28.3.3 on WSL 2, VM with 8 CPUs and 7.6 GB RAM |
 | PostgreSQL | 17.12 in Docker (`postgres:17`), default settings: `shared_buffers` 128 MB, `fsync` on, `synchronous_commit` on, `wal_sync_method` fdatasync |
 | Go | 1.27.4, benchmark running on Windows, connecting through Docker's port forwarding |
-| Other load | Grafana, Prometheus and the app were running but idle. Free memory was about 1 GB during the runs |
+| Other load | Grafana, Prometheus and the app were running but idle. Free memory was about 1 GB during E1a and about 2.5 GB during E1 |
+| E1 app | The service's Docker image, in its own container on the Compose network; `cmd/loadgen` on Windows sending through Docker's port forwarding |
 
 Two properties of this machine shape every result below:
 
@@ -165,12 +166,132 @@ service uses 4 workers in parallel, and concurrent commits can share a disk
 flush (group commit), which may change the ranking. The end-to-end E1 will
 show whether it does.
 
+## E1: insert strategies end to end
+
+**Question:** the same as E1a, but through the whole service: HTTP requests,
+the queue, 4 workers writing in parallel, and batches of 500.
+
+### What was measured
+
+Each run starts a fresh app container with the strategy under test, next to
+the Compose stack, writing to a separate `logs_bench` database that is emptied
+before every run. The table has its 5 secondary indexes, as in production.
+`cmd/loadgen` sends the traffic from Windows: 30 s of warm-up, then 60 s
+measured. During the measured part it reads the server's `/metrics`, so the
+figures below come from the server, not from the client's guess. Each
+strategy ran two workloads:
+
+- **Throughput:** 10,000 events/s in bulk requests of 100, more than any
+  strategy can save. The queue fills and the excess is rejected with `503`,
+  so "persisted events/s" is the strategy's ceiling.
+- **Latency:** 1,000 single-event requests/s, low enough for every strategy,
+  so latency and lag can be compared at the same load.
+
+Everything else used the defaults: 4 workers, batches of 500, a 5 s flush
+interval, a queue of 10,000 and 10 database connections. Every configuration
+ran 3 times, the strategies taking turns, and the tables show the median.
+**All 24 runs passed verification:** every event the server accepted was in
+the table afterwards (`rows added` = `logs_accepted_total` = `logs_persisted_total`),
+none was lost, and none ended up in a failed-batch file.
+
+To rerun: `bash loadtest/experiments/e1_insert_strategies.sh`, then
+`go run ./cmd/benchreport results/e1/*.json`.
+
+### Results
+
+**Throughput** (10,000 events/s offered):
+
+| Strategy | Persisted events/s (median) | Range of 3 runs | vs C | Flush of 500 (ms) | App CPU (%) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A `row` | 3,350 | 3,107–3,376 | 79% | 597 | 166 |
+| B `unnest` | 4,105 | 3,954–4,594 | 97% | 494 | 98 |
+| C `copy-direct` | **4,246** | 4,240–4,281 | 100% | 470 | 106 |
+| D `copy` (default) | 3,815 | 3,594–3,864 | 90% | 524 | 54 |
+
+**Latency** (1,000 single-event requests/s, all saved):
+
+| Strategy | p95 request (ms) | p99 request (ms) | p95 end-to-end lag (s) | Flush of 500 (ms) | App CPU (%) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A `row` | 11.7 | 38.0 | 2.43 | 499 | 118 |
+| B `unnest` | 14.8 | 44.1 | 2.40 | 143 | 87 |
+| C `copy-direct` | 6.8 | 39.1 | 2.39 | 110 | 70 |
+| D `copy` (default) | 2.8 | 11.8 | 2.40 | 134 | 68 |
+
+Request latency is measured by the client from when each request was due.
+Lag is the time from accepting an event to committing it, from the server's
+`ingest_to_persist_seconds` histogram.
+
+### What the numbers show
+
+**1. End to end, the four strategies are within 21% of each other.** In E1a,
+row by row was 5 to 12 times slower than the batched strategies. Here A
+reached 79% of C. The reason is that all four hit the same ceiling inside
+Postgres. During a 30 s overload run with D, sampling `pg_stat_activity`
+twice a second found the writing connections waiting on the write-ahead log
+in 79 of 80 samples: 60 times for the `WALWrite` lock and 19 times for
+`WalSync`, the disk flush itself. Postgres used only about 22% of a CPU.
+Every commit must flush the log to disk, flushes take about 35 ms on this
+machine (see [Environment](#environment)), and all 4 workers queue for the
+same log. A cheaper way of building the batch can't help much when every
+batch waits in the same line.
+
+**2. Four workers barely beat one.** C saved about 3,000 events/s with one
+connection in E1a, and 4,246 with four here: 1.4 times as much from 4 times
+the workers. Under overload each flush took about 4 times as long as at low
+load (D: 524 ms against 134 ms), because the workers were waiting for each
+other at the log. E3 (worker count) will measure this directly.
+
+**3. The strategies still differ in cost; it just doesn't show as
+throughput here.** At low load, where nothing queues, A took 499 ms per
+batch of 500, 3.7 times D's 134 ms, and used the most app CPU (one round
+trip per event). Under overload it used 166% CPU, against 54% for D. On a
+disk with fast flushes, these costs would decide the ranking again, as E1a's
+runs without the disk wait showed (6 to 21 times).
+
+**4. Lag at low load is set by how long batches take to fill, not by the
+strategy.** At 1,000 events/s spread over 4 workers, each worker collects
+250 events/s, so a batch of 500 fills in about 2 s. That's most of the 2.4 s
+p95 lag for every strategy. The histogram's buckets double in width (1.28 s,
+2.56 s, 5.12 s…), so differences under a few hundred milliseconds don't show
+in p95 lag. A's 0.37 s slower flushes should add about that much, but they
+fall inside one bucket. E4 (flush interval) looks at this lag directly.
+
+**5. Request latency doesn't depend on the strategy.** The handler only puts
+events in the queue, so the p95 and p99 differences in the latency table
+(2.8 to 14.8 ms) are noise: requests cross Windows' port forwarding into
+Docker on a laptop that was also running the database. Single runs varied as
+much as strategies did: D's p99 was 172 ms in one run and 9 ms in another.
+
+**6. Under overload the service stays correct.** It rejected the excess with
+`503` and `Retry-After`, accepted what fit in the queue, and saved every
+event it accepted, in all 12 overload runs.
+
+### Hypotheses from the plan, end to end
+
+| Hypothesis | Verdict |
+| --- | --- |
+| Strategy A is the slowest by a wide margin | **Overturned on this machine, end to end.** A is the slowest, but by 21%, not by a wide margin, because every strategy waits for the same slow disk flushes. A still costs the most: 3.7 times D's flush time at low load and the most CPU. On a fast disk, E1a suggests the wide margin returns |
+| C and D are close | **Confirmed.** D reached 90% of C (3,815 against 4,246 events/s) |
+
+### What this means
+
+- **The default stays D (`copy`).** B was 8% faster than D at the median, but
+  its 3 runs overlapped D's and spread more (3,954 to 4,594). That isn't
+  enough to switch, and both are safe to retry. The staging-table
+  optimisation and a run on a faster disk will decide between them.
+- **On this machine, the end-to-end ceiling is about 4,000 events/s, set by
+  log flushes.** The ways to raise it are fewer, larger commits (E2, batch
+  size), or flushes that don't wait for the disk (`synchronous_commit = off`,
+  which can lose the last few hundred milliseconds of commits in a crash).
+  The service already accepts at most `QUEUE_CAPACITY` unsaved events, so the
+  queue, not Postgres, is where that risk would grow.
+
 ## What's next
 
 - [x] A load generator (`cmd/loadgen`) and k6 scenarios (`loadtest/k6`) with
       an open workload model (`constant-arrival-rate`). See the README's
       "Load testing" section.
-- [ ] E1 end to end: the four strategies through the HTTP service with 4
+- [x] E1 end to end: the four strategies through the HTTP service with 4
       workers and a batch size of 500, checking that saved rows equal
       `logs_accepted_total` after every run.
 - [ ] Measure D with a per-connection staging table, as section 4.2 suggests.
