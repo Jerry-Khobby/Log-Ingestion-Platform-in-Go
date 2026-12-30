@@ -50,6 +50,8 @@ type options struct {
 	verifyTimeout time.Duration
 	databaseURL   string
 	jsonOut       string
+	label         string
+	serverStats   bool
 }
 
 func main() {
@@ -67,6 +69,8 @@ func main() {
 	flag.DurationVar(&o.verifyTimeout, "verify-timeout", 30*time.Second, "how long to wait for accepted events to be saved")
 	flag.StringVar(&o.databaseURL, "database-url", "", "if set, also count rows in the logs table before and after")
 	flag.StringVar(&o.jsonOut, "json", "", "also write the results to this JSON file")
+	flag.StringVar(&o.label, "label", "", "name for this run, copied into the JSON results")
+	flag.BoolVar(&o.serverStats, "server-stats", true, "read throughput, lag, CPU and memory from the server's /metrics during the measured part")
 	flag.Parse()
 
 	if o.rate <= 0 || o.duration <= 0 || o.warmup < 0 || o.warmup >= o.duration || o.bulk < 0 || o.maxInFlight < 1 {
@@ -87,6 +91,7 @@ type result struct {
 
 // Report is the summary, also written as JSON with -json.
 type Report struct {
+	Label            string         `json:"label,omitempty"`
 	Endpoint         string         `json:"endpoint"`
 	TargetRate       float64        `json:"target_requests_per_second"`
 	EventsPerRequest int            `json:"events_per_request"`
@@ -100,6 +105,7 @@ type Report struct {
 	Statuses         map[string]int `json:"statuses"`
 	LatencyMs        map[string]any `json:"latency_ms"`
 	AcceptedEvents   int            `json:"events_accepted"`
+	Server           *ServerStats   `json:"server,omitempty"`
 	Verify           *Verification  `json:"verify,omitempty"`
 }
 
@@ -149,8 +155,16 @@ func run(o options) error {
 	log.Printf("sending %.0f requests/s (%s) to %s for %s, measuring after %s",
 		o.rate, mode, endpoint, o.duration, o.warmup)
 
+	var watch *watcher
+	if o.serverStats {
+		watch = startWatching(client, o.url, o.warmup)
+	}
 	results, skipped := send(o, client, endpoint)
 	rep := summarise(o, endpoint, results, skipped)
+	rep.Label = o.label
+	if watch != nil {
+		rep.Server = watch.stop()
+	}
 
 	if o.verify {
 		rep.Verify = verify(o, client, before, rowsBefore, rep.AcceptedEvents)
@@ -345,32 +359,54 @@ type counters struct {
 }
 
 func readCounters(client *http.Client, base string) (counters, error) {
-	resp, err := client.Get(strings.TrimRight(base, "/") + "/metrics")
+	m, err := readMetrics(client, base)
 	if err != nil {
 		return counters{}, err
 	}
+	return counters{
+		accepted: m["logs_accepted_total"],
+		saved:    m["logs_persisted_total"],
+		failed:   m["failed_events_total"],
+		lost:     m["lost_events_total"],
+	}, nil
+}
+
+// metrics maps each sample in the Prometheus text format, labels included
+// (for example `batch_size_bucket{le="500"}`), to its value.
+type metrics map[string]float64
+
+func readMetrics(client *http.Client, base string) (metrics, error) {
+	resp, err := client.Get(strings.TrimRight(base, "/") + "/metrics")
+	if err != nil {
+		return nil, err
+	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return counters{}, fmt.Errorf("status %d", resp.StatusCode)
+		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
+	return parseMetrics(resp.Body)
+}
 
-	var c counters
-	targets := map[string]*float64{
-		"logs_accepted_total":  &c.accepted,
-		"logs_persisted_total": &c.saved,
-		"failed_events_total":  &c.failed,
-		"lost_events_total":    &c.lost,
-	}
-	sc := bufio.NewScanner(resp.Body)
+func parseMetrics(r io.Reader) (metrics, error) {
+	m := metrics{}
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
-		name, value, ok := strings.Cut(sc.Text(), " ")
-		if p := targets[name]; ok && p != nil {
-			if *p, err = strconv.ParseFloat(value, 64); err != nil {
-				return counters{}, fmt.Errorf("reading %s: %w", name, err)
-			}
+		line := sc.Text()
+		if line == "" || line[0] == '#' {
+			continue
 		}
+		// The value follows the last space; label values may contain spaces.
+		i := strings.LastIndexByte(line, ' ')
+		if i < 0 {
+			continue
+		}
+		v, err := strconv.ParseFloat(line[i+1:], 64)
+		if err != nil {
+			return nil, fmt.Errorf("reading %q: %w", line, err)
+		}
+		m[line[:i]] = v
 	}
-	return c, sc.Err()
+	return m, sc.Err()
 }
 
 func countRows(url string) (int64, error) {
@@ -448,6 +484,16 @@ func printReport(r Report) {
 	if len(r.LatencyMs) > 0 {
 		fmt.Printf("latency    p50 %v ms, p90 %v ms, p95 %v ms, p99 %v ms, p99.9 %v ms, max %v ms (from when each request was due)\n",
 			r.LatencyMs["p50"], r.LatencyMs["p90"], r.LatencyMs["p95"], r.LatencyMs["p99"], r.LatencyMs["p99.9"], r.LatencyMs["max"])
+	}
+	if s := r.Server; s != nil {
+		if s.ProblemsReadingIt != "" {
+			fmt.Printf("server     couldn't read stats: %s\n", s.ProblemsReadingIt)
+		} else {
+			fmt.Printf("server     %.1f events saved/s, %.1f accepted/s, %.0f rejected; %.1f events per flush, %.1f ms per flush\n",
+				s.PersistedPerSec, s.AcceptedPerSec, s.RejectedEvents, s.EventsPerFlush, s.FlushMs)
+			fmt.Printf("           end-to-end lag p50 %v s, p95 %v s, p99 %v s; CPU %.1f%%, peak memory %.1f MB, longest queue %.0f\n",
+				s.LagSeconds["p50"], s.LagSeconds["p95"], s.LagSeconds["p99"], s.CPUPercent, s.PeakRSSMB, s.MaxQueueLength)
+		}
 	}
 	if v := r.Verify; v != nil {
 		fmt.Printf("verify     server accepted %.0f, saved %.0f, kept in failed-batch file %.0f, lost %.0f",
